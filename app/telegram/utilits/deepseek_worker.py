@@ -7,6 +7,7 @@
 
 import asyncio
 import json
+import os
 import re
 from pathlib import Path
 
@@ -20,6 +21,7 @@ _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 )
+_DEEPSEEK_PROXY = os.environ.get("DEEPSEEK_PROXY") or None
 
 _PROMPT = """Ты модератор чата знакомств. Проанализируй жалобу и верни СТРОГО JSON:
 {"verdict": "violation|allowed|unclear", "reason": "краткое обоснование до 300 символов"}.
@@ -75,6 +77,7 @@ async def review_with_browser(prompt: str) -> str:
             locale="ru-RU",
             viewport={"width": 1280, "height": 900},
             args=["--disable-blink-features=AutomationControlled"],
+            proxy={"server": _DEEPSEEK_PROXY} if _DEEPSEEK_PROXY else None,
             timeout=config.DEEPSEEK_TIMEOUT_SEC * 1000,
         )
         page = context.pages[0] if context.pages else await context.new_page()

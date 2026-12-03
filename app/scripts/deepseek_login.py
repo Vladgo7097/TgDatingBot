@@ -9,6 +9,7 @@ DeepSeek вручную и закройте окно — профиль сохр
 """
 
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -38,6 +39,9 @@ async def main() -> None:
             locale="ru-RU",
             viewport={"width": 1280, "height": 900},
             args=["--disable-blink-features=AutomationControlled"],
+            proxy={"server": os.environ.get("DEEPSEEK_PROXY")}
+            if os.environ.get("DEEPSEEK_PROXY")
+            else None,
         )
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto(config.DEEPSEEK_URL)
