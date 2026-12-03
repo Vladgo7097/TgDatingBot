@@ -72,7 +72,7 @@ async def review_with_browser(prompt: str) -> str:
     async with async_playwright() as p:
         context = await p.chromium.launch_persistent_context(
             user_data_dir=str(_profile_path()),
-            headless=True,
+            headless=False,
             user_agent=_BROWSER_UA,
             locale="ru-RU",
             viewport={"width": 1280, "height": 900},

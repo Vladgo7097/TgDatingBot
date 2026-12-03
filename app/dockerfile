@@ -9,7 +9,7 @@ WORKDIR /usr/src/app
 COPY requirements.txt ./
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libatomic1 \
+    && apt-get install -y --no-install-recommends libatomic1 xvfb xauth \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install -r requirements.txt \
@@ -20,4 +20,4 @@ COPY . .
 # config.json исключён из образа; создаём шаблон без секретов
 RUN test -f config.json || cp config.example.json config.json
 
-CMD ["python", "main.py"]
+CMD ["xvfb-run", "-a", "python", "main.py"]
