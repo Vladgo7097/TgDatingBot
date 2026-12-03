@@ -1,0 +1,26 @@
+name: Remote server check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H 77.90.2.105 >> ~/.ssh/known_hosts
+
+      - name: Check server state
+        run: |
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o ConnectTimeout=30 root@77.90.2.105 '
+            echo "=== UPTIME ==="; uptime
+            echo "=== DOCKER ==="; docker ps --format "{{.Names}} {{.Status}}"
+            echo "=== APP LOGS ==="; docker logs app --tail 60 2>&1
+            echo "=== APP ENV ==="; docker exec app sh -c "echo ENABLED=$DEEPSEEK_ENABLED PROXY=$DEEPSEEK_PROXY DISPLAY=$DISPLAY; which xdpyinfo; which python"
+            echo "=== SSH ==="; systemctl is-active ssh || true
+            echo "=== MEMORY ==="; free -h
+          '
