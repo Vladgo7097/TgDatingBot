@@ -16,6 +16,11 @@ from telegram.utilits.alerts import notify_admins
 from telegram.utilits.log_limiter import warn_limited
 from telegram.admin.keyboards.complaints import ai_review_keyboard
 
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+)
+
 _PROMPT = """Ты модератор чата знакомств. Проанализируй жалобу и верни СТРОГО JSON:
 {"verdict": "violation|allowed|unclear", "reason": "краткое обоснование до 300 символов"}.
 
@@ -66,6 +71,10 @@ async def review_with_browser(prompt: str) -> str:
         context = await p.chromium.launch_persistent_context(
             user_data_dir=str(_profile_path()),
             headless=True,
+            user_agent=_BROWSER_UA,
+            locale="ru-RU",
+            viewport={"width": 1280, "height": 900},
+            args=["--disable-blink-features=AutomationControlled"],
             timeout=config.DEEPSEEK_TIMEOUT_SEC * 1000,
         )
         page = context.pages[0] if context.pages else await context.new_page()

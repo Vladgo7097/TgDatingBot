@@ -29,7 +29,15 @@ async def main() -> None:
 
     async with async_playwright() as p:
         context = await p.chromium.launch_persistent_context(
-            user_data_dir=str(profile), headless=False
+            user_data_dir=str(profile),
+            headless=False,
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+            ),
+            locale="ru-RU",
+            viewport={"width": 1280, "height": 900},
+            args=["--disable-blink-features=AutomationControlled"],
         )
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto(config.DEEPSEEK_URL)
