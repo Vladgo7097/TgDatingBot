@@ -18,5 +18,14 @@ jobs:
 
       - name: Pull and restart bot on server
         run: |
-          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes root@77.90.2.105 \
-            '/usr/local/bin/deploy-tgdating.sh'
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o ConnectTimeout=30 root@77.90.2.105 '
+            echo "=== REMOTE STATE ==="
+            uptime
+            docker ps --format "{{.Names}} {{.Status}}"
+            echo "=== APP LOGS ==="
+            docker logs app --tail 50 2>&1
+            echo "=== APP ENV ==="
+            docker exec app sh -c "echo ENABLED=$DEEPSEEK_ENABLED PROXY=$DEEPSEEK_PROXY DISPLAY=$DISPLAY; which xdpyinfo; which python"
+            echo "=== DEPLOY ==="
+            /usr/local/bin/deploy-tgdating.sh
+          '
