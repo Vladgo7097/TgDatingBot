@@ -8,8 +8,12 @@ WORKDIR /usr/src/app
 
 COPY requirements.txt ./
 
-RUN pip install -r requirements.txt
+RUN pip install -r requirements.txt \
+    && playwright install --with-deps chromium
 
 COPY . .
+
+# config.json исключён из образа; создаём шаблон без секретов
+RUN test -f config.json || cp config.example.json config.json
 
 CMD ["python", "main.py"]

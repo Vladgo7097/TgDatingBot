@@ -1,3 +1,5 @@
+import asyncio
+
 from aiogram import Router, F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery
@@ -5,6 +7,7 @@ from aiogram.fsm.context import FSMContext
 
 from telegram.admin.keyboards.main_menu import get_admin_panel
 from telegram.admin.states.admin import AdminManageStates, AdminBroadcastStates
+from telegram.utilits.tg_safe import safe_send
 from telegram.admin.handlers.moderation import send_next_profile, send_profiles_by_status
 from config import LIST_ADMIN_USER_ID
 from store import Store
@@ -84,18 +87,26 @@ async def st_broadcast_message(message: Message, state: FSMContext):
     limit = 100
     offset = 0
     while True:
-        users = Store.user.list(limit=limit, offset=offset)
+        users = Store.user.list(is_enabled=True, limit=limit, offset=offset)
         if not users:
             break
-        for user in users:
-            try:
-                await message.bot.copy_message(
-                    chat_id=user.user_id,
-                    from_chat_id=message.chat.id,
-                    message_id=message.message_id,
-                )
-                sent += 1
-            except Exception:
-                failed += 1
+        # Пачки по 10 + пауза: укладываемся в лимиты Telegram (≈30msg/sec)
+        for start in range(0, len(users), 10):
+            chunk = users[start:start + 10]
+            results = await asyncio.gather(
+                *(
+                    safe_send(
+                        message.bot.copy_message,
+                        chat_id=user.user_id,
+                        from_chat_id=message.chat.id,
+                        message_id=message.message_id,
+                    )
+                    for user in chunk
+                ),
+                return_exceptions=True,
+            )
+            sent += sum(1 for result in results if not isinstance(result, Exception))
+            failed += sum(1 for result in results if isinstance(result, Exception))
+            await asyncio.sleep(0.4)
         offset += limit
     await message.answer(f"Рассылка завершена\nОтправлено: {sent}\nНе отправлено (возможно эти аккаунты были удалены): {failed}.")

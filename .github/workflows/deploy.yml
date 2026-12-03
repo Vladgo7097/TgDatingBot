@@ -1,0 +1,22 @@
+name: Deploy TgDatingBot to VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H 77.90.2.105 >> ~/.ssh/known_hosts
+
+      - name: Pull and restart bot on server
+        run: |
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes root@77.90.2.105 \
+            '/usr/local/bin/deploy-tgdating.sh'

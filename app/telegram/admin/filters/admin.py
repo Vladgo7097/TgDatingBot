@@ -12,7 +12,9 @@ def _admin_ids() -> list[int]:
 class IsAdmin(Filter):
     async def __call__(self, event: types.Message | types.CallbackQuery) -> bool:
         user_id = event.from_user.id if event.from_user else 0
-        return user_id in _admin_ids() + [admin.user_id for admin in Store.admin.list()]
+        return user_id in _admin_ids() + [
+            admin.user_id for admin in Store.admin.list(limit=10000)
+        ]
 
 class IsSuperAdmin(Filter):
     async def __call__(self, event: types.Message | types.CallbackQuery) -> bool:

@@ -14,7 +14,7 @@ from telegram.utilits.send_profile import format_text
 from telegram.admin.states.admin import AdminModerationStates
 from telegram.user.keyboards.main_menu import main_menu
 from telegram.utilits.send import _send_with_files
-from store.elastic import index_profile
+from telegram.utilits.es_sync import enqueue_sync
 
 router = Router()
 
@@ -41,6 +41,8 @@ def _admin_profile_text(user, title: str, position: int | None = None, total: in
         f"User ID: {user.user_id}",
         format_text(user),
     ])
+    if user.is_anonymous:
+        lines.append(f"Имя для модератора: {user.name}")
     return "\n".join(lines)
 
 
@@ -134,11 +136,17 @@ async def cb_approve_profile(callback: CallbackQuery):
     if not user:
         await callback.message.answer("Анкета не найдена")
         return
+    if user.moderation_status == MODERATION_APPROVED:
+        return
 
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
     Store.user.update(user.id, is_approved=True, moderation_status=MODERATION_APPROVED)
     updated = Store.user.get_by_user_id(user_id)
     if updated:
-        index_profile(updated)
+        enqueue_sync(updated.user_id, "index")
     await _notify_profile_approved(callback.bot, user_id)
 
 
@@ -151,11 +159,13 @@ async def cb_reject_profile(callback: CallbackQuery, state: FSMContext):
     if not user:
         await callback.message.answer("Пользователь не найден")
         return
+    if user.moderation_status == MODERATION_REJECTED:
+        return
 
     Store.user.update(user.id, is_approved=False, moderation_status=MODERATION_REJECTED)
     updated = Store.user.get_by_user_id(user_id)
     if updated:
-        index_profile(updated)
+        enqueue_sync(updated.user_id, "index")
     await state.set_state(AdminModerationStates.waiting_reject_reason)
     await state.update_data(reject_user_id=user_id)
     try:
@@ -177,7 +187,7 @@ async def cb_reject_reason_skip(callback: CallbackQuery, state: FSMContext):
         try:
             await callback.bot.send_message(
                 chat_id=user_id,
-                text="Действие отменено",
+                text="Ваша анкета отклонена. Модератор не указал причину.",
             )
         except Exception:
             pass
@@ -302,7 +312,7 @@ async def cb_profile_status_do(callback: CallbackQuery):
     Store.user.update(user.id, is_approved=approved, moderation_status=target_status)
     updated = Store.user.get_by_user_id(user_id)
     if updated:
-        index_profile(updated)
+        enqueue_sync(updated.user_id, "index")
     if action == "approve":
         await _notify_profile_approved(callback.bot, user_id)
 

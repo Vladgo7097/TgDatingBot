@@ -1,6 +1,6 @@
 from aiogram import Router
 from telegram.admin.filters import admin
-from . import panel, moderation, admins, support
+from . import panel, moderation, admins, support, ai_review
 
 def setup_admin_handlers() -> Router:
     router = Router()
@@ -11,5 +11,6 @@ def setup_admin_handlers() -> Router:
     router.include_router(moderation.router)
     router.include_router(admins.router)
     router.include_router(support.router)
+    router.include_router(ai_review.router)
     
     return router

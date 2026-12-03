@@ -76,7 +76,6 @@ async def _send_with_files(
             elif file_type == 'sticker':
                 params['sticker'] = input_file
             
-            print(input_file)
             await file_methods[file_type](**params)
             
             if file_type not in ['photo', 'video', 'animation'] and text:
@@ -89,24 +88,24 @@ async def _send_with_files(
     # Отправка медиагруппы (только фото/видео)
     else:
         media = []
-        for i, file_path in enumerate(file_paths):
+        caption_used = False
+        for file_path in file_paths:
             file_path = _normalize_file_path(file_path)
             file_type = _get_file_type(file_path)
-            
+
+            use_caption = bool(text and reply_markup is None and not caption_used)
             if file_type == 'photo':
                 input_file = FSInputFile(file_path)
-                media_item = InputMediaPhoto(
-                    media=input_file,
-                    caption=text if i == 0 and reply_markup == None else None
+                media.append(
+                    InputMediaPhoto(media=input_file, caption=text if use_caption else None)
                 )
-                media.append(media_item)
+                caption_used = caption_used or use_caption
             elif file_type == 'video':
                 input_file = FSInputFile(file_path)
-                media_item = InputMediaVideo(
-                    media=input_file,
-                    caption=text if i == 0 and reply_markup == None  else None
+                media.append(
+                    InputMediaVideo(media=input_file, caption=text if use_caption else None)
                 )
-                media.append(media_item)
+                caption_used = caption_used or use_caption
             else:
                 # Неподдерживаемые типы для медиагруппы отправляем отдельно
                 await _send_single_file(
@@ -115,20 +114,20 @@ async def _send_with_files(
                     file_path=file_path,
                     file_type=file_type
                 )
-        
+
         if media:
             await bot.send_media_group(
                 chat_id=user_id,
                 media=media
             )
-            
-            # Отправляем клавиатуру отдельно
-            if reply_markup:
-                await bot.send_message(
-                    chat_id=user_id,
-                    text=text,
-                    reply_markup=reply_markup
-                )
+
+        # Текст мог не попасть в caption: смешанные файлы или отдельная клавиатура
+        if reply_markup or (text and not caption_used):
+            await bot.send_message(
+                chat_id=user_id,
+                text=text,
+                reply_markup=reply_markup
+            )
 
 async def _send_single_file(
     bot: Bot,
@@ -150,13 +149,25 @@ async def _send_single_file(
         await bot.send_audio(chat_id=user_id, audio=input_file)
     elif file_type == 'animation':
         await bot.send_animation(chat_id=user_id, animation=input_file)
+    elif file_type == 'voice':
+        await bot.send_voice(chat_id=user_id, voice=input_file)
+    elif file_type == 'video_note':
+        await bot.send_video_note(chat_id=user_id, video_note=input_file)
+    elif file_type == 'sticker':
+        await bot.send_sticker(chat_id=user_id, sticker=input_file)
             
 def _get_file_type(file_path: str) -> str:
     """Определяет тип файла по расширению"""
     ext = os.path.splitext(file_path)[1].lower()
     
+    # Видеосообщения и голосовые проверяем раньше общих типов
+    if ext == '.mp4' and ('video_note' in file_path.lower() or 'round' in file_path.lower()):
+        return 'video_note'
+    if ext == '.ogg' and 'voice' in file_path.lower():
+        return 'voice'
+
     # Фото
-    if ext in ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp']:
+    if ext in ['.jpg', '.jpeg', '.png', '.bmp', '.webp']:
         # WEBP может быть стикером или фото
         if ext == '.webp' and 'sticker' in file_path.lower():
             return 'sticker'
@@ -167,14 +178,8 @@ def _get_file_type(file_path: str) -> str:
     # Аудио
     elif ext in ['.mp3', '.ogg', '.wav', '.m4a', '.flac']:
         return 'audio'
-    # Голосовые (обычно .ogg)
-    elif ext == '.ogg' and 'voice' in file_path.lower():
-        return 'voice'
-    # Видеосообщения
-    elif ext == '.mp4' and ('video_note' in file_path.lower() or 'round' in file_path.lower()):
-        return 'video_note'
     # Стикеры
-    elif ext == '.webp' or ext == '.tgs':
+    elif ext == '.tgs':
         return 'sticker'
     # GIF анимации
     elif ext == '.gif':

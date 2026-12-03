@@ -1,6 +1,6 @@
 # TgDatingBot
 
-Telegram-бот знакомств на Python: создание и модерация анкет, поиск людей, лайки и мэтчи, жалобы, поддержка, рассылки и платная подписка через Robokassa.
+Telegram-бот знакомств на Python: создание и модерация анкет, поиск людей, лайки и мэтчи, жалобы, поддержка, рассылки, платная подписка и анонимная публикация через Telegram Stars. Другие способы оплаты не поддерживаются.
 
 ## Возможности
 
@@ -14,13 +14,13 @@ Telegram-бот знакомств на Python: создание и модера
 - жалобы на сервис и отдельные анкеты;
 - панель администратора: модерация, блокировки, ответы поддержки, управление администраторами, рассылки и цены подписок;
 - индексация анкет и подбор кандидатов через Elasticsearch;
-- локальное хранение основных данных в SQLite.
+- хранение основных данных в PostgreSQL.
 
 ## Технологии
 
 - Python 3.12;
 - aiogram 3;
-- SQLAlchemy 2 и SQLite;
+- SQLAlchemy 2, PostgreSQL 16 и psycopg 3;
 - Elasticsearch 8;
 - aiohttp;
 - Docker Compose.
@@ -31,9 +31,8 @@ Telegram-бот знакомств на Python: создание и модера
 .
 ├── app/
 │   ├── assets/              # статические изображения и видео бота
-│   ├── robokassa/           # формирование платежей и HTTP-обработчики
 │   ├── scripts/             # служебные скрипты и тестовые данные
-│   ├── store/               # модели, репозитории, SQLite и Elasticsearch
+│   ├── store/               # модели, репозитории, PostgreSQL и Elasticsearch
 │   ├── telegram/            # пользовательские и административные сценарии
 │   ├── utilits/             # геокодирование и работа с городами
 │   ├── config.py            # загрузка локального config.json
@@ -48,16 +47,16 @@ Telegram-бот знакомств на Python: создание и модера
 2. Скопируйте пример конфигурации:
 
    ```powershell
-   Copy-Item app/config.json.exemple app/config.json
+   Copy-Item app/config.example.json app/config.json
    ```
 
    В Linux/macOS:
 
    ```bash
-   cp app/config.json.exemple app/config.json
+   cp app/config.example.json app/config.json
    ```
 
-3. Заполните обязательные параметры в `app/config.json`: как минимум `bot_token`, `list_admin_user_id`, `db_path`, `downloads_path`, `elastic_url` и `elastic_index`.
+3. Заполните обязательные параметры в `app/config.json`: как минимум `bot_token`, `list_admin_user_id`, `database_url`, `downloads_path`, `elastic_url` и `elastic_index`. `db_path` нужен только для одноразового переноса старых данных из SQLite.
 4. Запустите сервисы:
 
    ```bash
@@ -70,19 +69,19 @@ Telegram-бот знакомств на Python: создание и модера
    docker compose logs -f app
    ```
 
-Остановить проект можно командой `docker compose down`. Данные Elasticsearch сохраняются в Docker volume `esdata`; SQLite находится по пути из `db_path`.
+Остановить проект можно командой `docker compose down`. Данные сохраняются в Docker volume'ах `pgdata` (PostgreSQL) и `esdata` (Elasticsearch). Перенос старых данных из SQLite: `python app/scripts/migrate_sqlite_to_postgres.py` (выполнять один раз, на пустой базе).
 
 > В `docker-compose.yml` используется `network_mode: host`. На Linux Elasticsearch доступен приложению по адресу `http://localhost:9200`. При запуске через Docker Desktop убедитесь, что host networking поддерживается и включён.
 
 ## Локальный запуск
 
-Нужны Python 3.12 и запущенный Elasticsearch 8.x.
+Нужны Python 3.12, PostgreSQL 16 и Elasticsearch 8.x. Поднять можно через `docker compose up -d postgres elasticsearch`.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r app/requirements.txt
-Copy-Item app/config.json.exemple app/config.json
+Copy-Item app/config.example.json app/config.json
 $env:BASE_PATH = "$(Resolve-Path app)\"
 python app/main.py
 ```
@@ -101,20 +100,17 @@ docker compose up -d elasticsearch
 | --- | --- |
 | `bot_token` | Секретный токен Telegram-бота |
 | `list_admin_user_id` | Список Telegram ID главных администраторов |
-| `db_path` | Путь к SQLite относительно `BASE_PATH`, например `store/db.sqlite` |
+| `database_url` | URL PostgreSQL, например `postgresql+psycopg://tgdating:tgdating@127.0.0.1:5432/tgdating` (можно переопределить переменной `DATABASE_URL`) |
+| `db_path` | Путь к старой SQLite-базе для одноразового переноса |
 | `downloads_path` | Каталог загруженных медиа относительно `BASE_PATH` |
 | `free_view_limit` | Дневной лимит анкет без подписки |
-| `subscription_price_3_days` | Цена подписки на 3 дня в копейках |
-| `subscription_price_7_days` | Цена подписки на 7 дней в копейках |
-| `subscription_price_30_days` | Цена подписки на 30 дней в копейках |
-| `anonymous_profile_price` | Цена анонимной публикации в копейках |
+| `subscription_price_3_days` | Цена подписки на 3 дня в Telegram Stars |
+| `subscription_price_7_days` | Цена подписки на 7 дней в Telegram Stars |
+| `subscription_price_30_days` | Цена подписки на 30 дней в Telegram Stars |
+| `anonymous_profile_price` | Цена анонимной публикации в Telegram Stars |
 | `nominatim_user_agent` | Идентификатор приложения для Nominatim |
 | `elastic_url` | URL Elasticsearch |
 | `elastic_index` | Имя индекса анкет |
-
-Для Robokassa используются `robokassa_merchant_login`, `robokassa_password_1`, `robokassa_password_2`, `robokassa_is_test`, `robokassa_payment_url`, `robokassa_result_host`, `robokassa_result_port` и `robokassa_result_path`.
-
-Для приёма уведомлений Robokassa адрес Result URL должен быть доступен из интернета и вести на путь из `robokassa_result_path`, по умолчанию `/robokassa/result`. В проекте также предусмотрены страницы `/robokassa/success` и `/robokassa/fail`.
 
 ## Команды администратора
 
@@ -123,16 +119,55 @@ docker compose up -d elasticsearch
 - `/support` — получить следующее обращение;
 - `/addadmin` и `/deladmin` — добавить или удалить администратора через Telegram-контакт;
 - `/setadminlevel <user_id> <0|1>` — изменить уровень доступа;
-- `/setprice <3|7|30> <цена_в_рублях>` — изменить цену тарифа.
+- `/setprice <3|7|30> <цена_в_звёздах>` — изменить цену тарифа.
 
 ID владельцев из `list_admin_user_id` имеют уровень супер-администратора. Не публикуйте этот список без необходимости.
 
 ## Безопасность данных
 
 - `app/config.json` предназначен только для локальных секретов и исключён из Git;
-- SQLite, загруженные пользовательские медиа и журналы также исключены из Git, поскольку могут содержать персональные данные;
+- Данные PostgreSQL (volume `pgdata`), загруженные пользовательские медиа и журналы также исключены из Git, поскольку могут содержать персональные данные;
 - в репозиторий следует добавлять только шаблоны конфигурации с пустыми значениями секретов;
 - если токен или пароль когда-либо попал в коммит, одного удаления файла недостаточно: секрет нужно немедленно перевыпустить и затем очистить историю Git;
 - перед публикацией изменений рекомендуется проверить индекс командой `git diff --cached` и запустить специализированный сканер секретов, например Gitleaks.
 
-Не передавайте `config.json`, базу SQLite, содержимое каталогов `downloads` и `log` третьим лицам.
+Не передавайте `config.json`, бэкапы PostgreSQL, содержимое каталогов `downloads` и `log` третьим лицам.
+
+## Тесты
+
+```powershell
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+Тесты работы с базой запускаются отдельно, когда PostgreSQL поднят:
+
+```powershell
+$env:RUN_DB_TESTS = "1"
+pytest -q
+```
+
+## Метрики
+
+При запуске бота поднимается локальный эндпоинт `http://127.0.0.1:9091/metrics` в формате Prometheus: счётчики из БД, очередь модерации, задачи outbox и число активных FSM-состояний.
+
+## ИИ-проверка жалоб через DeepSeek (браузер на сервере)
+
+Воркер читает жалобы на анкеты из очереди `Complaint.ai_status`, открывает DeepSeek в постоянном профиле Chromium и отправляет туда текст жалобы и профиль. Вердикт сохраняется в БД, админы получают сообщение с кнопками «Бан по жалобе» / «Отклонить жалобу». Решение всегда остаётся за человеком.
+
+Подготовка на сервере:
+
+1. Установить зависимости: `pip install -r app/requirements.txt` (в образе Docker это уже делает `playwright install --with-deps chromium`).
+2. **Один раз** авторизоваться в DeepSeek вручную: `python app/scripts/deepseek_login.py`. В открывшемся окне войти в аккаунт и закрыть браузер — профиль сохранится в `app/deepseek-profile/`.
+3. Включить флаг одним из способов: переменная `DEEPSEEK_ENABLED=true` в `.env` рядом с `docker-compose.yml` или `"deepseek_enabled": true` в `app/config.json` (если файла нет, бот возьмёт `config.example.json`). На время настройки оставьте `false`.
+4. Перезапустить бота. Воркер запускается автоматически вместе с ботом.
+
+Важно: использовать личный аккаунт DeepSeek через автоматизацию может нарушать условия сервиса; проверь допустимость такой схемы. Профиль браузера содержит сессию — не публикуй его и не добавляй в git (уже в `.gitignore`).
+
+## Резервные копии
+
+```powershell
+python app/scripts/backup_db.py
+```
+
+Скрипт сохраняет сжатый `pg_dump` в каталог `backups/` и удаляет копии старше 7 дней. Каталог `backups/` исключён из Git. Для боевого сервера добавьте вызов скрипта в cron.

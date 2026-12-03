@@ -1,0 +1,43 @@
+"""Однократная авторизация DeepSeek в постоянном профиле браузера.
+
+Запуск на сервере:
+    python app/scripts/deepseek_login.py
+
+Откроется окно Chromium (нужен графический доступ или Xvfb). Войдите в
+DeepSeek вручную и закройте окно — профиль сохранится и воркер будет
+использовать его при DEEPSEEK_ENABLED=true.
+"""
+
+import asyncio
+import sys
+from pathlib import Path
+
+import config
+
+
+async def main() -> None:
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        print("Playwright не установлен: pip install -r app/requirements.txt")
+        return
+
+    profile = Path(config.DEEPSEEK_PROFILE_DIR)
+    if not profile.is_absolute():
+        profile = Path(config.BASE_PATH) / profile
+    profile.mkdir(parents=True, exist_ok=True)
+
+    async with async_playwright() as p:
+        context = await p.chromium.launch_persistent_context(
+            user_data_dir=str(profile), headless=False
+        )
+        page = context.pages[0] if context.pages else await context.new_page()
+        await page.goto(config.DEEPSEEK_URL)
+        print("Авторизуйтесь в DeepSeek и Закройте окно браузера.")
+        await page.wait_for_event("close", timeout=0)
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    asyncio.run(main())

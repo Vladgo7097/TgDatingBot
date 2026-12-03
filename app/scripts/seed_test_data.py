@@ -1,4 +1,3 @@
-from datetime import datetime
 from pathlib import Path
 import shutil
 
@@ -8,9 +7,11 @@ sys.path.append(".")
 
 from store import Store
 from store.elastic.indexer import index_profile
+from utilits.dt import utc_now
 
 
 def seed() -> None:
+    Store.init_db()
     base_image = Path("assets/downloads/test_image.png")
     base_image.parent.mkdir(parents=True, exist_ok=True)
     if not base_image.exists():
@@ -59,7 +60,7 @@ def seed() -> None:
                 is_enabled=True,
                 is_anonymous=True,
                 profile_version=1,
-                expire_subscription_date=datetime.utcnow(),
+                expire_subscription_date=utc_now(),
             )
             user = Store.user.get_by_user_id(user_id)
 

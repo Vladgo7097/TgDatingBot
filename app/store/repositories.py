@@ -1,17 +1,33 @@
 # store/repositories.py
+import threading
+import time
+import uuid
 from typing import Type, TypeVar, Generic, Optional, List, Dict, Any
 from datetime import datetime
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 from sqlalchemy.engine import Engine
 
+from utilits.dt import utc_now
+
 from store.models import (
+    AdminActionTable,
+    AnonAccessTable,
+    RateLimitTable,
     BaseTable,
+    ConsentTable,
     UsersTable,
     AdminTable,
     MediaTable,
     ComplaintTable,
     SwipeTable,
+    MatchTable,
+    ViewTable,
+    OutboxTable,
+    BlockTable,
+    MetricTable,
+    PersistentBlockTable,
     CityTable,
     PaymentTable,
 )
@@ -77,8 +93,7 @@ class Repository(Generic[ModelT]):
                 return False
 
             for field_name, value in fields.items():
-                if value is not None:
-                    setattr(obj, field_name, value)
+                setattr(obj, field_name, value)
 
             session.commit()
             return True
@@ -94,38 +109,187 @@ class Repository(Generic[ModelT]):
 
 
 class UsersRepository(Repository[UsersTable]):
+    """Кэш анкет на 15 секунд: get_by_user_id вызывается почти в каждом хендлере."""
+
+    _CACHE_TTL = 15.0
+    _MISS_TTL = 2.0  # отсутствие пользователя кэшируем коротко
+
     def __init__(self, engine: Engine):
         super().__init__(engine, UsersTable)
+        self._cache: dict[int, tuple[float, Optional[UsersTable]]] = {}
+        self._id_to_user_id: dict[int, int] = {}
+
+    def _user_id_by_id(self, id: int) -> int | None:
+        if id in self._id_to_user_id:
+            return self._id_to_user_id[id]
+        with Session(self.engine) as s:
+            user_id = s.query(UsersTable.user_id).filter(
+                UsersTable.id == id
+            ).scalar()
+        if user_id:
+            self._id_to_user_id[id] = user_id
+        return user_id
+
+    def _invalidate_user(self, user_id: int | None, id: int | None = None) -> None:
+        if user_id is None:
+            self._cache.clear()
+            self._id_to_user_id.clear()
+            return
+        self._cache.pop(user_id, None)
+        if id is not None:
+            self._id_to_user_id.pop(id, None)
+
+    def create(self, **fields) -> int:
+        result = super().create(**fields)
+        user_id = fields.get("user_id")
+        if user_id is not None:
+            self._id_to_user_id[result] = user_id
+        self._invalidate_user(user_id)
+        return result
+
+    def update(self, id: int, **fields) -> bool:
+        user_id = self._user_id_by_id(id)
+        result = super().update(id, **fields)
+        self._invalidate_user(user_id, id)
+        return result
+
+    def delete(self, id: int) -> bool:
+        user_id = self._user_id_by_id(id)
+        result = super().delete(id)
+        self._invalidate_user(user_id, id)
+        return result
+
+    def get_by_user_ids(self, user_ids: list[int]) -> dict[int, UsersTable]:
+        """Одним запросом достаёт всех кандидатов, минуя N+1."""
+        if not user_ids:
+            return {}
+        now = time.monotonic()
+        result: dict[int, UsersTable] = {}
+        missing: list[int] = []
+        for user_id in user_ids:
+            cached = self._cache.get(user_id)
+            if cached and now - cached[0] < self._CACHE_TTL and cached[1] is not None:
+                result[user_id] = cached[1]
+            else:
+                missing.append(user_id)
+        if missing:
+            with Session(self.engine) as s:
+                rows = s.query(UsersTable).filter(
+                    UsersTable.user_id.in_(missing)
+                ).all()
+            for user in rows:
+                result[user.user_id] = user
+                self._cache[user.user_id] = (now, user)
+                self._id_to_user_id[user.id] = user.user_id
+        return result
 
     def get_by_user_id(self, user_id: int) -> Optional[UsersTable]:
-        """Находит пользователя по telegram user_id"""
+        """Находит пользователя по telegram user_id, кэшируя результат."""
+        cached = self._cache.get(user_id)
+        now = time.monotonic()
+        if cached is not None:
+            ttl = self._CACHE_TTL if cached[1] is not None else self._MISS_TTL
+            if now - cached[0] < ttl:
+                return cached[1]
+            # Запись истекла — убираем и отображение id -> user_id, иначе оно копится
+            self._id_to_user_id = {
+                key: value
+                for key, value in self._id_to_user_id.items()
+                if value != user_id
+            }
+
         with Session(self.engine) as s:
-            return s.query(UsersTable).filter(
+            user = s.query(UsersTable).filter(
                 UsersTable.user_id == user_id
             ).first()
+        if user:
+            self._id_to_user_id[user.id] = user_id
+        self._cache[user_id] = (now, user)
+        return user
 
 class AdminRepository(Repository[AdminTable]):
     def __init__(self, engine: Engine):
         super().__init__(engine, AdminTable)
         
 class MediaRepository(Repository[MediaTable]):
+    """Файлы анкеты меняются редко, но читаются при каждом показе карточки."""
+
     def __init__(self, engine: Engine):
         super().__init__(engine, MediaTable)
+        self._cache: dict[int, List[MediaTable]] = {}
+
+    def list(
+        self,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        order_by: Optional[Any] = None,
+        **filters: Any,
+    ) -> List[MediaTable]:
+        user_id = filters.get("user_id")
+        if user_id is not None and len(filters) == 1:
+            if user_id not in self._cache:
+                self._cache[user_id] = super().list(
+                    limit=10000, user_id=user_id
+                )
+            return self._cache[user_id][offset:offset + limit]
+        return super().list(
+            limit=limit, offset=offset, order_by=order_by, **filters
+        )
+
+    def create(self, **fields) -> int:
+        result = super().create(**fields)
+        self._cache.clear()
+        return result
+
+    def update(self, id: int, **fields) -> bool:
+        result = super().update(id, **fields)
+        self._cache.clear()
+        return result
+
+    def delete(self, id: int) -> bool:
+        result = super().delete(id)
+        self._cache.clear()
+        return result
 
 
 class CityRepository(Repository[CityTable]):
+    """Города меняются редко — держим их в памяти, сбрасывая при upsert."""
+
+    _MAX_CACHE = 5000
+
     def __init__(self, engine: Engine):
         super().__init__(engine, CityTable)
+        self._by_norm: dict[str, Optional[CityTable]] = {}
+        self._by_name: dict[str, Optional[CityTable]] = {}
+
+    def _trim(self) -> None:
+        if len(self._by_norm) > self._MAX_CACHE:
+            self._by_norm.clear()
+        if len(self._by_name) > self._MAX_CACHE:
+            self._by_name.clear()
 
     def get_by_norm(self, norm: str) -> Optional[CityTable]:
+        if norm in self._by_norm:
+            return self._by_norm[norm]
         with Session(self.engine) as s:
-            return s.query(CityTable).filter(CityTable.norm == norm).first()
+            city = s.query(CityTable).filter(CityTable.norm == norm).first()
+        self._by_norm[norm] = city
+        self._trim()
+        return city
 
     def get_by_name(self, name: str) -> Optional[CityTable]:
+        if name in self._by_name:
+            return self._by_name[name]
         with Session(self.engine) as s:
-            return s.query(CityTable).filter(CityTable.name == name).first()
+            city = s.query(CityTable).filter(CityTable.name == name).first()
+        self._by_name[name] = city
+        self._trim()
+        return city
 
     def upsert(self, norm: str, name: str, lat: float, lon: float) -> int:
+        self._by_norm.clear()
+        self._by_name.clear()
         with Session(self.engine) as s:
             existing = s.query(CityTable).filter(CityTable.norm == norm).first()
             if existing:
@@ -141,15 +305,220 @@ class CityRepository(Repository[CityTable]):
             return obj.id
 
 
+class RateLimitsRepository(Repository[RateLimitTable]):
+    def __init__(self, engine: Engine):
+        super().__init__(engine, RateLimitTable)
+
+    def hit(self, user_id: int, bucket: int) -> int:
+        """Атомарный инкремент счётчика окна, общий для всех инстансов."""
+        stmt = (
+            pg_insert(RateLimitTable)
+            .values(user_id=user_id, bucket=bucket, count=1, last_seen_at=utc_now())
+            .on_conflict_do_update(
+                index_elements=["user_id", "bucket"],
+                set_={
+                    "count": RateLimitTable.count + 1,
+                    "last_seen_at": utc_now(),
+                },
+            )
+            .returning(RateLimitTable.count)
+        )
+        with self.engine.begin() as conn:
+            return int(conn.execute(stmt).scalar_one())
+
+    def online_count(self, since: datetime) -> int:
+        with Session(self.engine) as s:
+            return int(
+                s.query(func.count(RateLimitTable.user_id.distinct()))
+                .filter(RateLimitTable.last_seen_at >= since)
+                .scalar()
+                or 0
+            )
+
+    def cleanup(self, old_bucket: int, older_than: datetime) -> None:
+        with Session(self.engine) as s:
+            rows = s.query(RateLimitTable).filter(
+                RateLimitTable.bucket < old_bucket,
+                RateLimitTable.last_seen_at < older_than,
+            ).all()
+            for row in rows:
+                s.delete(row)
+            s.commit()
+
+
+class AnonAccessRepository(Repository[AnonAccessTable]):
+    def __init__(self, engine: Engine):
+        super().__init__(engine, AnonAccessTable)
+
+    def grant(self, user_id: int, charge_id: str) -> None:
+        stmt = (
+            pg_insert(AnonAccessTable)
+            .values(user_id=user_id, charge_id=charge_id, revoked=False)
+            .on_conflict_do_update(
+                index_elements=["user_id"],
+                set_={
+                    "charge_id": charge_id,
+                    "revoked": False,
+                    "paid_at": utc_now(),
+                },
+            )
+        )
+        with self.engine.begin() as conn:
+            conn.execute(stmt)
+
+    def has(self, user_id: int) -> bool:
+        return bool(
+            self.list(user_id=user_id, revoked=False, limit=1)
+        )
+
+    def revoke(self, user_id: int) -> None:
+        with Session(self.engine) as s:
+            row = s.query(AnonAccessTable).filter(
+                AnonAccessTable.user_id == user_id
+            ).first()
+            if row:
+                row.revoked = True
+                s.commit()
+
+
+class AdminActionsRepository(Repository[AdminActionTable]):
+    def __init__(self, engine: Engine):
+        super().__init__(engine, AdminActionTable)
+
+    def log(
+        self,
+        actor_id: int,
+        action: str,
+        target_id: int | None = None,
+        details: str | None = None,
+    ) -> None:
+        self.create(
+            actor_id=actor_id,
+            action=action,
+            target_id=target_id,
+            details=details,
+        )
+
+
 class ComplaintsRepository(Repository[ComplaintTable]):
     def __init__(self, engine: Engine):
         super().__init__(engine, ComplaintTable)
 
-    def get_by_admin_message_id(self, admin_message_id: int) -> Optional[ComplaintTable]:
+    def claim_next(self, complaint_type: int, admin_id: int):
+        """Атомарно взять следующую жалобу: два админа не получат одну и ту же."""
+        with Session(self.engine, expire_on_commit=False) as s:
+            complaint = (
+                s.query(ComplaintTable)
+                .filter(
+                    ComplaintTable.status == 0,
+                    ComplaintTable.complaint_type == complaint_type,
+                )
+                .order_by(ComplaintTable.id)
+                .with_for_update(skip_locked=True)
+                .first()
+            )
+            if not complaint:
+                return None
+            complaint.status = 1
+            complaint.admin_id = admin_id
+            complaint.claimed_at = utc_now()
+            s.commit()
+            return complaint
+
+    def get_by_admin_message_id(
+        self, admin_message_id: int, admin_id: int | None = None
+    ) -> Optional[ComplaintTable]:
+        # message_id уникален только внутри чата: у двух админов номера
+        # сообщений совпадают, поэтому без admin_id ответ уходит не туда.
         with Session(self.engine) as s:
-            return s.query(ComplaintTable).filter(
+            query = s.query(ComplaintTable).filter(
                 ComplaintTable.admin_message_id == admin_message_id
-            ).first()
+            )
+            if admin_id is not None:
+                query = query.filter(ComplaintTable.admin_id == admin_id)
+            return query.first()
+
+    def count_recent_by_target(self, target_id: int, since: datetime) -> int:
+        with Session(self.engine) as s:
+            return int(
+                s.query(func.count(ComplaintTable.id)).filter(
+                    ComplaintTable.target_user_id == target_id,
+                    ComplaintTable.created_at >= since,
+                ).scalar()
+                or 0
+            )
+
+    def count_recent_by_user(self, user_id: int, since: datetime) -> int:
+        with Session(self.engine) as s:
+            return int(
+                s.query(func.count(ComplaintTable.id)).filter(
+                    ComplaintTable.user_id == user_id,
+                    ComplaintTable.created_at >= since,
+                ).scalar()
+                or 0
+            )
+
+    # --- очередь ИИ-проверки жалоб (DeepSeek через браузер) ---
+    def enqueue_ai(self, complaint_id: int, text: str = "") -> None:
+        with Session(self.engine) as s:
+            row = s.get(ComplaintTable, complaint_id)
+            if row:
+                row.ai_status = "pending"
+                row.ai_error = None
+                row.ai_input = text[:4000]
+                s.commit()
+
+    def list_ai_pending(self, limit: int = 5) -> List[ComplaintTable]:
+        with Session(self.engine, expire_on_commit=False) as s:
+            return (
+                s.query(ComplaintTable)
+                .filter(ComplaintTable.ai_status == "pending")
+                .order_by(ComplaintTable.id)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+                .all()
+            )
+
+    def mark_ai_processing(self, complaint_id: int) -> bool:
+        with Session(self.engine) as s:
+            row = s.get(ComplaintTable, complaint_id)
+            if not row or row.ai_status != "pending":
+                return False
+            row.ai_status = "processing"
+            row.ai_attempts = (row.ai_attempts or 0) + 1
+            s.commit()
+            return True
+
+    def save_ai_result(self, complaint_id: int, verdict: str, reason: str) -> None:
+        with Session(self.engine) as s:
+            row = s.get(ComplaintTable, complaint_id)
+            if row:
+                row.ai_status = "done"
+                row.ai_verdict = verdict[:200]
+                row.ai_reason = reason[:2000]
+                row.ai_reviewed_at = utc_now()
+                row.ai_error = None
+                s.commit()
+
+    def fail_ai(self, complaint_id: int, error: str, max_attempts: int) -> None:
+        with Session(self.engine) as s:
+            row = s.get(ComplaintTable, complaint_id)
+            if not row:
+                return
+            row.ai_error = error[:1000]
+            if (row.ai_attempts or 0) >= max_attempts:
+                row.ai_status = "failed"
+            else:
+                row.ai_status = "pending"
+            s.commit()
+
+    def reset_stale_ai(self) -> None:
+        with Session(self.engine) as s:
+            for row in s.query(ComplaintTable).filter(
+                ComplaintTable.ai_status == "processing"
+            ).all():
+                row.ai_status = "pending"
+            s.commit()
 
 
 class SwipesRepository(Repository[SwipeTable]):
@@ -169,6 +538,109 @@ class SwipesRepository(Repository[SwipeTable]):
                 .order_by(SwipeTable.created_at.desc())
             )
             return query.offset(offset).limit(limit).all()
+
+    def incoming_like_candidates(
+        self, user_id: int, limit: int = 30
+    ) -> List[SwipeTable]:
+        """Входящие лайки одним запросом: без мэтчей, блокировок и выключенных анкет."""
+        with Session(self.engine) as s:
+            return (
+                s.query(SwipeTable)
+                .join(UsersTable, UsersTable.user_id == SwipeTable.user_id)
+                .filter(
+                    SwipeTable.target_user_id == user_id,
+                    SwipeTable.action == 1,
+                    SwipeTable.user_id != user_id,
+                    UsersTable.is_approved.is_(True),
+                    UsersTable.is_enabled.is_(True),
+                )
+                .outerjoin(
+                    MatchTable,
+                    or_(
+                        and_(
+                            MatchTable.first_user_id == user_id,
+                            MatchTable.second_user_id == SwipeTable.user_id,
+                        ),
+                        and_(
+                            MatchTable.first_user_id == SwipeTable.user_id,
+                            MatchTable.second_user_id == user_id,
+                        ),
+                    ),
+                )
+                .filter(MatchTable.id.is_(None))
+                .outerjoin(
+                    BlockTable,
+                    or_(
+                        and_(
+                            BlockTable.user_id == user_id,
+                            BlockTable.blocked_user_id == SwipeTable.user_id,
+                        ),
+                        and_(
+                            BlockTable.user_id == SwipeTable.user_id,
+                            BlockTable.blocked_user_id == user_id,
+                        ),
+                    ),
+                )
+                .filter(BlockTable.id.is_(None))
+                .outerjoin(
+                    PersistentBlockTable,
+                    or_(
+                        and_(
+                            PersistentBlockTable.user_id == user_id,
+                            PersistentBlockTable.blocked_user_id == SwipeTable.user_id,
+                        ),
+                        and_(
+                            PersistentBlockTable.user_id == SwipeTable.user_id,
+                            PersistentBlockTable.blocked_user_id == user_id,
+                        ),
+                    ),
+                )
+                .filter(PersistentBlockTable.id.is_(None))
+                .order_by(SwipeTable.created_at.desc())
+                .limit(limit)
+                .all()
+            )
+
+    def swiped_versions(
+        self, user_id: int, target_ids: list[int]
+    ) -> dict[int, set[int]]:
+        """Версии согласия кандидатов, которые уже свайпнул пользователь."""
+        if not target_ids:
+            return {}
+        with Session(self.engine) as s:
+            rows = (
+                s.query(
+                    SwipeTable.target_user_id,
+                    SwipeTable.target_consent_version,
+                    SwipeTable.target_version,
+                )
+                .filter(
+                    SwipeTable.user_id == user_id,
+                    SwipeTable.target_user_id.in_(target_ids),
+                )
+                .all()
+            )
+        result: dict[int, set[int]] = {}
+        for target_id, consent_version, version in rows:
+            result.setdefault(target_id, set()).add(
+                consent_version or version or 1
+            )
+        return result
+
+    def swipe_keys(self, user_id: int, limit: int = 10000) -> set[tuple[int, int]]:
+        """Только нужные колонки для фильтрации кандидатов — без загрузки ORM-объектов."""
+        with Session(self.engine) as s:
+            rows = (
+                s.query(
+                    SwipeTable.target_user_id,
+                    SwipeTable.target_consent_version,
+                    SwipeTable.target_version,
+                )
+                .filter(SwipeTable.user_id == user_id)
+                .limit(limit)
+                .all()
+            )
+        return {(row[0], row[1] or row[2] or 1) for row in rows}
 
     def get_by_user_target_version(
         self, user_id: int, target_user_id: int, target_version: int
@@ -202,6 +674,449 @@ class SwipesRepository(Repository[SwipeTable]):
             return int(count or 0)
 
 
+class MatchesRepository(Repository[MatchTable]):
+    def __init__(self, engine: Engine):
+        super().__init__(engine, MatchTable)
+
+    def exists_pair(self, user_a: int, user_b: int) -> bool:
+        first, second = sorted((user_a, user_b))
+        with Session(self.engine) as s:
+            return s.query(MatchTable).filter(
+                MatchTable.first_user_id == first,
+                MatchTable.second_user_id == second,
+            ).first() is not None
+
+    def list_for_user(self, user_id: int, limit: int = 100) -> List[MatchTable]:
+        with Session(self.engine) as s:
+            return s.query(MatchTable).filter(
+                (MatchTable.first_user_id == user_id)
+                | (MatchTable.second_user_id == user_id)
+            ).order_by(MatchTable.created_at.desc()).limit(limit).all()
+
+    def claim_contact_send(self, match_id: int) -> bool:
+        """Атомарно резервирует отправку контактов: True только для первого вызова."""
+        with Session(self.engine) as s:
+            match = (
+                s.query(MatchTable)
+                .filter(
+                    MatchTable.id == match_id,
+                    MatchTable.is_active.is_(True),
+                    MatchTable.first_revealed.is_(True),
+                    MatchTable.second_revealed.is_(True),
+                    MatchTable.contact_sent.is_(False),
+                )
+                .with_for_update()
+                .first()
+            )
+            if not match:
+                return False
+            match.contact_sent = True
+            s.commit()
+            return True
+
+    def deactivate_pair(self, user_a: int, user_b: int) -> int:
+        """Закрыть мэтч между двумя пользователями (например, при блокировке)."""
+        first, second = sorted((user_a, user_b))
+        with Session(self.engine) as s:
+            rows = (
+                s.query(MatchTable)
+                .filter(
+                    MatchTable.first_user_id == first,
+                    MatchTable.second_user_id == second,
+                    MatchTable.is_active.is_(True),
+                )
+                .all()
+            )
+            for row in rows:
+                row.is_active = False
+            s.commit()
+            return len(rows)
+
+    def count_active(self) -> int:
+        with Session(self.engine) as s:
+            return int(
+                s.query(func.count(MatchTable.id))
+                .filter(MatchTable.is_active.is_(True))
+                .scalar()
+                or 0
+            )
+
+    def count_active_for_user(self, user_id: int) -> int:
+        with Session(self.engine) as s:
+            return int(
+                s.query(func.count(MatchTable.id))
+                .filter(
+                    (MatchTable.first_user_id == user_id)
+                    | (MatchTable.second_user_id == user_id),
+                    MatchTable.is_active.is_(True),
+                )
+                .scalar()
+                or 0
+            )
+
+    def confirm_reveal(self, match_id: int, user_id: int) -> tuple[bool, int] | None:
+        """Отметить согласие на раскрытие контакта. Возвращает (оба подтвердили, другой ID)."""
+        with Session(self.engine) as s:
+            match = (
+                s.query(MatchTable)
+                .filter(MatchTable.id == match_id)
+                .with_for_update()
+                .first()
+            )
+            if not match or not match.is_active:
+                return None
+            if match.first_user_id == user_id:
+                match.first_revealed = True
+                other = match.second_user_id
+            elif match.second_user_id == user_id:
+                match.second_revealed = True
+                other = match.first_user_id
+            else:
+                return None
+            s.commit()
+            return match.first_revealed and match.second_revealed, other
+
+    def deactivate_for_user(self, user_id: int) -> int:
+        """Закрыть мэтчи при бане/удалении пользователя."""
+        with Session(self.engine) as s:
+            rows = s.query(MatchTable).filter(
+                (MatchTable.first_user_id == user_id)
+                | (MatchTable.second_user_id == user_id),
+                MatchTable.is_active.is_(True),
+            ).all()
+            for row in rows:
+                row.is_active = False
+            s.commit()
+            return len(rows)
+
+
+class BlockRepository(Repository[BlockTable]):
+    def __init__(self, engine: Engine):
+        super().__init__(engine, BlockTable)
+
+    def _persist(self, user_id: int, blocked_user_id: int) -> None:
+        stmt = (
+            pg_insert(PersistentBlockTable)
+            .values(user_id=user_id, blocked_user_id=blocked_user_id)
+            .on_conflict_do_nothing()
+        )
+        with self.engine.begin() as conn:
+            conn.execute(stmt)
+
+    def block(self, user_id: int, blocked_user_id: int) -> bool:
+        if self.is_blocked(user_id, blocked_user_id):
+            return False
+        self.create(user_id=user_id, blocked_user_id=blocked_user_id)
+        self._persist(user_id, blocked_user_id)
+        return True
+
+    def unblock(self, user_id: int, blocked_user_id: int) -> bool:
+        active = self.list(
+            user_id=user_id, blocked_user_id=blocked_user_id, limit=10
+        )
+        for row in active:
+            self.delete(row.id)
+
+        with Session(self.engine) as s:
+            persistent = s.query(PersistentBlockTable).filter(
+                PersistentBlockTable.user_id == user_id,
+                PersistentBlockTable.blocked_user_id == blocked_user_id,
+            ).all()
+            for row in persistent:
+                s.delete(row)
+            s.commit()
+        return bool(active or persistent)
+
+    def delete_active_for_user(self, user_id: int) -> None:
+        """Удалить только строки с FK перед удалением пользователя."""
+        with Session(self.engine) as s:
+            rows = s.query(BlockTable).filter(
+                (BlockTable.user_id == user_id)
+                | (BlockTable.blocked_user_id == user_id)
+            ).all()
+            for row in rows:
+                s.delete(row)
+            s.commit()
+
+    def _persistent_pairs(self, user_id: int) -> set[int]:
+        with Session(self.engine) as s:
+            outgoing = s.query(PersistentBlockTable.blocked_user_id).filter(
+                PersistentBlockTable.user_id == user_id
+            ).all()
+            incoming = s.query(PersistentBlockTable.user_id).filter(
+                PersistentBlockTable.blocked_user_id == user_id
+            ).all()
+        return {row[0] for row in outgoing} | {row[0] for row in incoming}
+
+    def is_blocked(self, first: int, second: int) -> bool:
+        with Session(self.engine) as s:
+            active = s.query(BlockTable).filter(
+                (
+                    (BlockTable.user_id == first) & (BlockTable.blocked_user_id == second)
+                )
+                | (
+                    (BlockTable.user_id == second) & (BlockTable.blocked_user_id == first)
+                )
+            ).first() is not None
+            if active:
+                return True
+            persistent = s.query(PersistentBlockTable).filter(
+                (
+                    (PersistentBlockTable.user_id == first)
+                    & (PersistentBlockTable.blocked_user_id == second)
+                )
+                | (
+                    (PersistentBlockTable.user_id == second)
+                    & (PersistentBlockTable.blocked_user_id == first)
+                )
+            ).first() is not None
+        return persistent
+
+    def blocked_by_user(self, user_id: int) -> set[int]:
+        active = {row.blocked_user_id for row in self.list(user_id=user_id, limit=10000)}
+        return active | self._persistent_pairs(user_id)
+
+    def related_ids(self, user_id: int) -> set[int]:
+        # Только ID, без загрузки ORM-объектов — используется в поиске на каждый запрос
+        with Session(self.engine) as s:
+            outgoing = s.query(BlockTable.blocked_user_id).filter(
+                BlockTable.user_id == user_id
+            ).all()
+            incoming = s.query(BlockTable.user_id).filter(
+                BlockTable.blocked_user_id == user_id
+            ).all()
+        return (
+            {row[0] for row in outgoing}
+            | {row[0] for row in incoming}
+            | self._persistent_pairs(user_id)
+        )
+
+
+class MetricsRepository(Repository[MetricTable]):
+    """Счётчики копятся в памяти и сбрасываются в БД пачкой раз в N секунд."""
+
+    def __init__(self, engine: Engine):
+        super().__init__(engine, MetricTable)
+        self._pending: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def increment(self, name: str, amount: int = 1) -> None:
+        with self._lock:
+            self._pending[name] = self._pending.get(name, 0) + amount
+
+    def claim_alert(self, name: str, now: int, interval: int) -> bool:
+        """Атомарно резервирует отправку алерта: True только если прошло interval."""
+        stmt = (
+            pg_insert(MetricTable)
+            .values(name=name, value=now)
+            .on_conflict_do_update(
+                index_elements=["name"],
+                set_={"value": now},
+                where=(MetricTable.value < now - interval),
+            )
+            .returning(MetricTable.id)
+        )
+        with self.engine.begin() as conn:
+            return conn.execute(stmt).scalar_one_or_none() is not None
+
+    def flush(self) -> None:
+        with self._lock:
+            pending = self._pending
+            self._pending = {}
+        if not pending:
+            return
+        with self.engine.begin() as conn:
+            for name, value in pending.items():
+                conn.execute(
+                    pg_insert(MetricTable)
+                    .values(name=name, value=value)
+                    .on_conflict_do_update(
+                        index_elements=["name"],
+                        set_={"value": MetricTable.value + value},
+                    )
+                )
+
+    def get_all(self) -> Dict[str, int]:
+        with self._lock:
+            pending = dict(self._pending)
+        with Session(self.engine) as s:
+            # Служебные метки времени алертов — не пользовательские счётчики
+            result = {
+                row.name: row.value
+                for row in s.query(MetricTable).all()
+                if not row.name.startswith("alert_")
+            }
+        for name, value in pending.items():
+            result[name] = result.get(name, 0) + value
+        return result
+
+
+class ConsentRepository(Repository[ConsentTable]):
+    def __init__(self, engine: Engine):
+        super().__init__(engine, ConsentTable)
+
+    def accept(self, user_id: int, document: str) -> None:
+        """Идемпотентно записать факт принятия документа пользователем."""
+        stmt = (
+            pg_insert(ConsentTable)
+            .values(user_id=user_id, document=document)
+            .on_conflict_do_nothing()
+        )
+        with self.engine.begin() as conn:
+            conn.execute(stmt)
+
+    def has(self, user_id: int, document: str) -> bool:
+        return self.count(user_id=user_id, document=document) > 0
+
+    def has_any(self, user_id: int) -> bool:
+        return self.count(user_id=user_id) > 0
+
+
+class OutboxRepository(Repository[OutboxTable]):
+    def __init__(self, engine: Engine):
+        super().__init__(engine, OutboxTable)
+
+    def enqueue(self, entity_id: int, operation: str, entity_type: str = "user") -> int:
+        return self.create(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            operation=operation,
+            status="pending",
+            attempts=0,
+        )
+
+    def claim_batch(self, limit: int = 20) -> List[OutboxTable]:
+        with Session(self.engine, expire_on_commit=False) as s:
+            rows = (
+                s.query(OutboxTable)
+                .filter(OutboxTable.status == "pending")
+                .order_by(OutboxTable.id)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+                .all()
+            )
+            for row in rows:
+                row.status = "processing"
+            s.commit()
+            return rows
+
+    def mark_done(self, event_id: int) -> None:
+        self.update(event_id, status="done")
+
+    def mark_failed(self, event_id: int, error: str) -> None:
+        with Session(self.engine) as s:
+            row = s.get(OutboxTable, event_id)
+            if not row:
+                return
+            row.attempts = (row.attempts or 0) + 1
+            row.last_error = error[:1000]
+            row.status = "failed" if row.attempts >= 5 else "pending"
+            s.commit()
+
+    def reset_stale(self) -> None:
+        with Session(self.engine) as s:
+            rows = s.query(OutboxTable).filter(
+                OutboxTable.status == "processing"
+            ).all()
+            for row in rows:
+                row.status = "pending"
+            s.commit()
+
+
+class ViewsRepository(Repository[ViewTable]):
+    def __init__(self, engine: Engine):
+        super().__init__(engine, ViewTable)
+
+    def reserve(
+        self,
+        user_id: int,
+        target_user_id: int,
+        limit: int | None,
+        since: datetime | None,
+    ) -> str | None:
+        """Атомарно резервирует показ. Возвращает impression_id или None, если квота исчерпана."""
+        impression_id = uuid.uuid4().hex
+        with self.engine.begin() as conn:
+            # Сериализуем проверку квоты для одного пользователя
+            conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": user_id})
+            if limit is not None:
+                count = (
+                    conn.execute(
+                        func.count(ViewTable.id).select().where(
+                            ViewTable.user_id == user_id,
+                            ViewTable.created_at >= since,
+                        )
+                    ).scalar()
+                    or 0
+                )
+                if count >= limit:
+                    return None
+            conn.execute(
+                self.model.__table__.insert().values(
+                    user_id=user_id,
+                    target_user_id=target_user_id,
+                    impression_id=impression_id,
+                )
+            )
+        return impression_id
+
+    def viewed_from(self, user_id: int, target_ids: list[int]) -> set[int]:
+        """Какие из переданных кандидатов уже показывались пользователю."""
+        if not target_ids:
+            return set()
+        with Session(self.engine) as s:
+            rows = (
+                s.query(ViewTable.target_user_id)
+                .filter(
+                    ViewTable.user_id == user_id,
+                    ViewTable.target_user_id.in_(target_ids),
+                )
+                .all()
+            )
+        return {row[0] for row in rows}
+
+    def target_ids(self, user_id: int, limit: int = 10000) -> set[int]:
+        """IDs уже показанных анкет без загрузки целых строк."""
+        with Session(self.engine) as s:
+            rows = (
+                s.query(ViewTable.target_user_id)
+                .filter(ViewTable.user_id == user_id)
+                .limit(limit)
+                .all()
+            )
+        return {row[0] for row in rows}
+
+    def release(self, impression_id: str) -> None:
+        """Возвращает квоту, если анкету не удалось показать."""
+        with Session(self.engine) as s:
+            row = s.query(ViewTable).filter(
+                ViewTable.impression_id == impression_id
+            ).first()
+            if row:
+                s.delete(row)
+                s.commit()
+
+    def belongs(self, impression_id: str, user_id: int, target_user_id: int) -> bool:
+        with Session(self.engine) as s:
+            return s.query(ViewTable).filter(
+                ViewTable.impression_id == impression_id,
+                ViewTable.user_id == user_id,
+                ViewTable.target_user_id == target_user_id,
+            ).first() is not None
+
+    def count_by_user_since(self, user_id: int, since: datetime) -> int:
+        with Session(self.engine) as s:
+            count = (
+                s.query(func.count(ViewTable.id))
+                .filter(
+                    ViewTable.user_id == user_id,
+                    ViewTable.created_at >= since,
+                )
+                .scalar()
+            )
+            return int(count or 0)
+
+
 class PaymentsRepository(Repository[PaymentTable]):
     def __init__(self, engine: Engine):
         super().__init__(engine, PaymentTable)
@@ -209,3 +1124,54 @@ class PaymentsRepository(Repository[PaymentTable]):
     def get_by_invoice_id(self, invoice_id: int) -> Optional[PaymentTable]:
         with Session(self.engine) as s:
             return s.query(PaymentTable).filter(PaymentTable.invoice_id == invoice_id).first()
+
+    def get_by_charge_id(self, charge_id: str) -> Optional[PaymentTable]:
+        with Session(self.engine) as s:
+            return s.query(PaymentTable).filter(
+                PaymentTable.charge_id == charge_id
+            ).first()
+
+    def register_stars(
+        self,
+        *,
+        user_id: int,
+        charge_id: str,
+        payment_type: str,
+        payload: str,
+        amount: int,
+        currency: str,
+        plan_id: int | None,
+    ) -> bool:
+        """Атомарно записать Stars-платёж. False — платёж уже обработан."""
+        invoice_id = (uuid.uuid4().int % (2**63 - 1)) or 1
+        stmt = (
+            pg_insert(PaymentTable)
+            .values(
+                invoice_id=invoice_id,
+                user_id=user_id,
+                payment_type=payment_type,
+                payload=payload,
+                amount=amount,
+                currency=currency,
+                plan_id=plan_id,
+                status=1,
+                is_applied=True,
+                charge_id=charge_id,
+            )
+            .on_conflict_do_nothing(index_elements=["charge_id"])
+            .returning(PaymentTable.id)
+        )
+        with self.engine.begin() as conn:
+            return conn.execute(stmt).scalar_one_or_none() is not None
+
+    def mark_refunded(self, id: int) -> None:
+        self.update(id, status=2, is_refunded=True)
+
+    def latest_refundable(self, user_id: int):
+        payments = self.list(
+            user_id=user_id, status=1, is_refunded=False, limit=1000
+        )
+        return next(
+            (payment for payment in reversed(payments) if payment.charge_id),
+            None,
+        )

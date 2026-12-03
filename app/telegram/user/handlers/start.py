@@ -1,80 +1,98 @@
 from aiogram import F, Router
 from aiogram.filters import CommandStart
+from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
-    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     Message,
+    MessageEntity,
 )
 
+from config import (
+    LEGAL_LINKS,
+    LEGAL_TITLES,
+    LEGAL_INTRO,
+    LEGAL_ACCEPT_TEXT,
+    LEGAL_ACCEPT_EMOJI,
+)
+import config
 from store import Store
 from telegram.user.keyboards.main_menu import main_menu, start_continue_keyboard
 
 router = Router()
 
-OFFER_LINK = "https://telegra.ph/PUBLICHNAYA-OFERTA-02-23-9"
-DATA_POLICY_LINK = "https://telegra.ph/dfadsfsa-02-18"
-MAILINGS_LINK = "https://telegra.ph/Soglasie-na-poluchenie-rassylok-02-19-24"
-SOCIAL_PUBLICATION_LINK = "https://telegra.ph/Soglasie-na-publikaciyu-v-socialnyh-setyah-02-19"
-SPECIAL_CATEGORIES_LINK = "https://telegra.ph/Soglasie-na-obrabotku-specialnyh-kategorij-personalnyh-dannyh-02-19"
+OFFER_LINK = LEGAL_LINKS.get("offer", "")
+DATA_POLICY_LINK = LEGAL_LINKS.get("data_policy", "")
+MAILINGS_LINK = LEGAL_LINKS.get("mailings", "")
+SOCIAL_PUBLICATION_LINK = LEGAL_LINKS.get("social", "")
+SPECIAL_CATEGORIES_LINK = LEGAL_LINKS.get("special_categories", "")
+
+
+def _custom_emoji_entity(emoji_id: str) -> list[MessageEntity] | None:
+    """Первые два UTF-16 юнита текста — заглушка под кастомный эмодзи."""
+    if not emoji_id:
+        return None
+    return [
+        MessageEntity(
+            type="custom_emoji",
+            offset=0,
+            length=2,
+            custom_emoji_id=emoji_id,
+        )
+    ]
+
+
+def _utf16_len(text: str) -> int:
+    return sum(2 if ord(char) > 0xFFFF else 1 for char in text)
+
+
+def _docs_content() -> tuple[str, list[MessageEntity]]:
+    """Текст правил и entities: эмодзи, жирный заголовок и ссылки."""
+    heading = "📋 Прежде чем начать"
+    text = f"{heading}\n{LEGAL_INTRO}\n\n"
+    entities = _custom_emoji_entity(config.DOCS_HEADING_EMOJI) or []
+    entities.append(
+        MessageEntity(
+            type="bold",
+            offset=_utf16_len("📋 "),
+            length=_utf16_len("Прежде чем начать"),
+        )
+    )
+
+    offset = _utf16_len(text)
+    for key, url in LEGAL_LINKS.items():
+        if not url:
+            continue
+        title = LEGAL_TITLES.get(key, key)
+        entities.append(
+            MessageEntity(
+                type="text_link",
+                offset=offset,
+                length=_utf16_len(title),
+                url=url,
+            )
+        )
+        text += f"{title}\n"
+        offset = _utf16_len(text)
+    return text.rstrip("\n"), entities
 
 
 def _docs_consents_text() -> str:
-    return "\n".join(
-        [
-            "📋 <b>Прежде чем начать</b>",
-            "Для работы сервиса ознакомься с документами и подтверди согласие:",
-            "",
-            "<b>Обязательно:</b>",
-            f"<a href='{OFFER_LINK}'>Публичная Оферта</a>",
-            f"<a href='{DATA_POLICY_LINK}'>Согласие на обработку персональных данных</a>",
-            "",
-            "<b>Добровольно (сервис работает и без этого):</b>",
-            f"<a href='{MAILINGS_LINK}'>Согласие на получение рассылок</a>",
-            f"<a href='{SOCIAL_PUBLICATION_LINK}'>Согласие на публикацию в социальных сетях</a>",
-            "",
-            f"<a href='{SPECIAL_CATEGORIES_LINK}'>Согласие на обработку специальных категорий персональных данных</a>"
-        ]
-    )
+    return _docs_content()[0]
 
 
-def _docs_consents_keyboard(
-    required: bool = False,
-    mailings: bool = False,
-    social: bool = False,
-) -> InlineKeyboardMarkup:
-    req_icon = "✅" if required else "⬜"
-    mailing_icon = "✅" if mailings else "🔔"
-    social_icon = "✅" if social else "📱"
-    r, m, s = int(required), int(mailings), int(social)
-
+def _docs_consents_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"{req_icon} Принимаю обязательные условия",
-                    callback_data=f"user:start:docs:toggle_required:{r}:{m}:{s}",
+                    text=LEGAL_ACCEPT_TEXT,
+                    callback_data="user:start:docs:accept",
+                    icon_custom_emoji_id=LEGAL_ACCEPT_EMOJI or None,
                 )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"{mailing_icon} Хочу рассылки",
-                    callback_data=f"user:start:docs:toggle_mailings:{r}:{m}:{s}",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"{social_icon} Согласен на публикацию",
-                    callback_data=f"user:start:docs:toggle_social:{r}:{m}:{s}",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="➡️ Продолжить",
-                    callback_data=f"user:start:docs:continue:{r}:{m}:{s}",
-                )
-            ],
+            ]
         ]
     )
 
@@ -88,7 +106,19 @@ async def show_main_menu(callback: CallbackQuery) -> None:
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message):
+async def cmd_start(message: Message, state: FSMContext):
+    # /start должен прервать незавершённый сценарий, иначе состояние анкеты
+    # останется активным и перехватит следующие сообщения пользователя
+    await state.clear()
+    if Store.consent.has_any(message.from_user.id):
+        user = Store.user.get_by_user_id(message.from_user.id)
+        await message.answer(
+            "Выберите действие:",
+            reply_markup=main_menu(
+                user is not None, user.is_enabled if user else True
+            ),
+        )
+        return
     user = Store.user.get_by_user_id(message.from_user.id)
     if user:
         await message.answer(
@@ -96,18 +126,14 @@ async def cmd_start(message: Message):
             reply_markup=main_menu(True, user.is_enabled if user else True),
         )
         return
-    await message.bot.send_video_note(
-        chat_id=message.chat.id,
-        video_note=FSInputFile("./assets/start_circle.mp4")
-    )
     await message.bot.send_message(
         chat_id=message.chat.id,
         text="\n".join([
-            "Добро пожаловать в проект 3 метра❤️",
+            "❤️ Добро пожаловать в «5 метров Знакомства»",
             "",
             "Нажми «Продолжить», чтобы начать.",
         ]),
-        parse_mode="HTML",
+        entities=_custom_emoji_entity(config.WELCOME_EMOJI),
         reply_markup=start_continue_keyboard(),
     )
 
@@ -115,39 +141,22 @@ async def cmd_start(message: Message):
 @router.callback_query(F.data == "user:start:continue")
 async def cb_start_continue(callback: CallbackQuery):
     await callback.answer()
-    await callback.message.answer(
-        _docs_consents_text(),
-        parse_mode="HTML",
-        reply_markup=_docs_consents_keyboard(),
-    )
-
-
-@router.callback_query(F.data.startswith("user:start:docs:"))
-async def cb_start_docs(callback: CallbackQuery):
-    _, _, _, action, required_raw, mailings_raw, social_raw = callback.data.split(":")
-    required = bool(int(required_raw))
-    mailings = bool(int(mailings_raw))
-    social = bool(int(social_raw))
-
-    if action == "toggle_required":
-        required = not required
-    elif action == "toggle_mailings":
-        mailings = not mailings
-    elif action == "toggle_social":
-        social = not social
-    elif action == "continue":
-        if not required:
-            await callback.answer("Нужно принять обязательные условия", show_alert=True)
-            return
-        await callback.answer()
+    if Store.consent.has_any(callback.from_user.id):
         await show_main_menu(callback)
         return
-
-    await callback.answer()
-    await callback.message.edit_reply_markup(
-        reply_markup=_docs_consents_keyboard(
-            required=required,
-            mailings=mailings,
-            social=social,
-        )
+    text, entities = _docs_content()
+    await callback.message.answer(
+        text,
+        entities=entities,
+        reply_markup=_docs_consents_keyboard(),
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
+
+
+@router.callback_query(F.data == "user:start:docs:accept")
+async def cb_start_docs(callback: CallbackQuery):
+    await callback.answer()
+    for key, url in LEGAL_LINKS.items():
+        if url:
+            Store.consent.accept(callback.from_user.id, key)
+    await show_main_menu(callback)

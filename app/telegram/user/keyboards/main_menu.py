@@ -1,45 +1,62 @@
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import (
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
+
+import config
+
+LABEL_SEARCH = "Смотреть анкеты"
+LABEL_PROFILE = "Моя анкета"
+LABEL_MATCHES = "Мои мэтчи"
+LABEL_SUBSCRIPTION = "Подписка"
+LABEL_SUPPORT = "Поддержка"
+LABEL_CREATE = "Создать анкету"
+LABEL_ABOUT = "О боте"
+
+MENU_EMOJI = getattr(config, "MENU_EMOJI", {})
 
 
-def main_menu(is_created: bool = False, is_enabled: bool = True) -> InlineKeyboardMarkup:
+def _icon(key: str) -> str | None:
+    return MENU_EMOJI.get(key) or None
+
+
+def _label(key: str, emoji: str, text: str) -> str:
+    # Если кастомной иконки нет — оставляем обычный эмодзи в тексте
+    return text if _icon(key) else f"{emoji} {text}"
+
+
+def _button(key: str, emoji: str, text: str) -> KeyboardButton:
+    return KeyboardButton(
+        text=_label(key, emoji, text),
+        icon_custom_emoji_id=_icon(key),
+    )
+
+
+def main_menu(is_created: bool = False, is_enabled: bool = True) -> ReplyKeyboardMarkup:
     if is_created:
-        inline_keyboard = [
+        keyboard = [
+            [_button("search", "🔍", LABEL_SEARCH)],
             [
-                InlineKeyboardButton(
-                    text="🔍 Смотреть анкеты", callback_data="user:main_menu:search"
-                ),
+                _button("profile", "👤", LABEL_PROFILE),
+                _button("matches", "❤️", LABEL_MATCHES),
             ],
             [
-                InlineKeyboardButton(
-                    text="👤 Моя анкета", callback_data="user:main_menu:myprofile"
-                )
+                _button("subscription", "💎", LABEL_SUBSCRIPTION),
+                _button("support", "💬", LABEL_SUPPORT),
             ],
-            [
-                InlineKeyboardButton(
-                    text="❤️ Мои мэтчи", callback_data="user:main_menu:matches"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="💎 Подписка", callback_data="user:main_menu:paysub"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="💬 Поддержка", callback_data="user:main_menu:complaint"
-                )
-            ],
+            [_button("about", "ℹ️", LABEL_ABOUT)],
         ]
     else:
-        inline_keyboard = [
-            [
-                InlineKeyboardButton(
-                    text="👤 Создать анкету", callback_data="user:main_menu:createprofile"
-                )
-            ],
-        ]
+        keyboard = [[_button("create", "👤", LABEL_CREATE)]]
 
-    return InlineKeyboardMarkup(inline_keyboard=inline_keyboard)
+    return ReplyKeyboardMarkup(
+        keyboard=keyboard,
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Выберите действие",
+    )
 
 
 def start_continue_keyboard() -> InlineKeyboardMarkup:
@@ -47,7 +64,8 @@ def start_continue_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Продолжить", callback_data="user:start:continue"
+                    text="Продолжить", callback_data="user:start:continue",
+                    icon_custom_emoji_id=config.FLOW_EMOJI.get("continue") or None,
                 )
             ]
         ]

@@ -1,16 +1,21 @@
 from aiogram import Bot, Dispatcher
-from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import BOT_TOKEN
+from telegram.storage import PostgresStorage
+from telegram.commands import setup_commands
 from telegram.user import setup_user_handlers
 from telegram.admin.handlers import setup_admin_handlers
 from telegram.middlewares.logging import UserActionLoggingMiddleware
+from telegram.middlewares.rate_limit import RateLimitMiddleware
+
 
 class DatingBot():
     def __init__(self):
         self.bot = Bot(token=BOT_TOKEN)
-        self.dp = Dispatcher(storage=MemoryStorage())
+        self.dp = Dispatcher(storage=PostgresStorage())
+        self.dp.message.middleware(RateLimitMiddleware())
         self.dp.message.middleware(UserActionLoggingMiddleware())
+        self.dp.callback_query.middleware(RateLimitMiddleware())
         self.dp.callback_query.middleware(UserActionLoggingMiddleware())
         
         # Регистрируем пользовательские хендлеры
@@ -22,6 +27,7 @@ class DatingBot():
         self.dp.include_router(admin_router)
         
     async def start(self):
+        await setup_commands(self.bot)
         await self.dp.start_polling(self.bot)
     
     async def stop(self):

@@ -1,4 +1,6 @@
 /.*
+!/.github/
+!/.github/**
 AGENTS.md
 venv/
 log/
@@ -6,3 +8,6 @@ config.json
 *.pyc
 downloads/
 *.sqlite
+backups/
+deepseek-profile/
+.pytest_cache/

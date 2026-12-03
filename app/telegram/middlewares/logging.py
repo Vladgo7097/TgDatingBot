@@ -1,20 +1,38 @@
 from __future__ import annotations
 
 from aiogram import BaseMiddleware
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import CallbackQuery, Message
 
 import config
 
 
 class UserActionLoggingMiddleware(BaseMiddleware):
+    """Техническое логирование без текста сообщений и персональных данных."""
+
     async def __call__(self, handler, event, data):
         user_id = getattr(getattr(event, "from_user", None), "id", None)
-        action = None
 
         if isinstance(event, Message):
-            action = event.text or event.caption or event.content_type
+            event_type = "message"
+            content_type = event.content_type
         elif isinstance(event, CallbackQuery):
-            action = event.data
+            event_type = "callback"
+            content_type = None
+        else:
+            event_type = type(event).__name__
+            content_type = None
 
-        config.logger.info(f"[user_action] user_id={user_id} action={action}")
-        return await handler(event, data)
+        status = "ok"
+        try:
+            return await handler(event, data)
+        except Exception as exc:
+            status = f"error:{type(exc).__name__}"
+            raise
+        finally:
+            config.logger.info(
+                "[user_action] user_id=%s event=%s content_type=%s status=%s",
+                user_id,
+                event_type,
+                content_type,
+                status,
+            )

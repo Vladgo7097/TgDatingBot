@@ -1,0 +1,111 @@
+{
+    "bot_token": "",
+    "list_admin_user_id": [
+        8350367322
+    ],
+    "db_path": "store/db.sqlite",
+    "database_url": "postgresql+psycopg://tgdating:CHANGE_ME@127.0.0.1:5432/tgdating",
+    "downloads_path": "assets/downloads/",
+    "subscription_price_3_days": 50,
+    "subscription_price_7_days": 100,
+    "subscription_price_30_days": 250,
+    "anonymous_profile_price": 100,
+    "free_view_limit": 50,
+    "match_message_effect_id": "5046509860389126442",
+    "premium_badge_emoji": "5211137245335034133",
+    "menu_emoji": {
+        "search": "5210741365314466539",
+        "profile": "5413740297320440148",
+        "matches": "5413526433718904205",
+        "subscription": "5208918061502999293",
+        "support": "5413857558517553804",
+        "create": "5372926953978341366",
+        "about": "5411618265648634159"
+    },
+    "legal_links": {
+        "offer": "https://telegra.ph/Polzovatelskoe-soglashenie--5-metrov-Znakomstva-11-25",
+        "data_policy": "https://telegra.ph/Politika-obrabotki-personalnyh-dannyh--5-metrov-Znakomstva-11-25",
+        "mailings": "https://telegra.ph/Soglasie-na-poluchenie-rassylok--5-metrov-Znakomstva-11-25",
+        "social": "https://telegra.ph/Soglasie-na-publikaciyu-v-socialnyh-setyah--5-metrov-Znakomstva-11-25",
+        "special_categories": "https://telegra.ph/Soglasie-na-obrabotku-specialnyh-kategorij-dannyh--5-metrov-Znakomstva-11-25",
+        "refund": "https://telegra.ph/Pravila-oplaty-i-vozvrata-Telegram-Stars--5-metrov-Znakomstva-11-26"
+    },
+    "legal_titles": {
+        "offer": "Пользовательское соглашение",
+        "data_policy": "Политика обработки персональных данных",
+        "mailings": "Согласие на получение рассылок",
+        "social": "Согласие на публикацию в социальных сетях",
+        "special_categories": "Согласие на обработку специальных категорий данных",
+        "refund": "Правила оплаты и возврата Telegram Stars"
+    },
+    "legal_intro": "Для работы сервиса необходимо ознакомиться со всеми документами и принять их.",
+    "legal_accept_text": "✅ Принимаю все условия",
+    "nominatim_user_agent": "TgDatingBot/1.0 (contact: you@example.com)",
+    "elastic_url": "http://localhost:9200",
+    "elastic_index": "profiles",
+    "profile_menu_emoji": {
+        "delete": "5411218378423575851",
+        "back": "5413573223092624530",
+        "disable": "5413643931139219521",
+        "enable": "5413424119007978384",
+        "edit": "5413637948249775643"
+    },
+    "subscription_buy_emoji": "5458870142924526130",
+    "profile_section_emoji": {
+        "about": "5208801311406992105",
+        "activity": "5211099252054344816",
+        "partner": "5210983700254209154",
+        "family": "5210954206713785976"
+    },
+    "about_emoji": {
+        "title": "5411618265648634159",
+        "online": "5215522595922779944",
+        "total": "5413789964322250454",
+        "active": "5411126895620167819",
+        "likes": "5361563222132405424",
+        "matches": "5451609943092239685",
+        "views": "5424885441100782420"
+    },
+    "subscription_feature_emoji": {
+        "heading": "5472164874886846699",
+        "unlimited": "5458870142924526130",
+        "viewers": "5233246225146332642",
+        "badge": "5211137245335034133",
+        "priority": "5451609943092239685",
+        "more_likes": "5431449001532594346"
+    },
+    "profile_action_emoji": {
+        "like": "5220205699413354141",
+        "dislike": "5219811545969636235",
+        "complaint": "5411101937565214389",
+        "block": "5411337207283749733"
+    },
+    "flow_emoji": {
+        "continue": "5219873543822552796",
+        "done": "5219918031093804250",
+        "publish_open": "5219996328347611350",
+        "publish_anonymous": "5219799605960551982",
+        "publish_type": "5219946884684098154",
+        "reset_confirm": "5219918031093804250",
+        "reset_cancel": "5219820844573830099",
+        "delete_confirm": "5220218773293805620",
+        "delete_cancel": "5219820844573830099",
+        "subscription": "5217430763993082249",
+        "pay": "5219842345180115294",
+        "pay_stars": "5219842345180115294",
+        "invite": "5411350246804461567",
+        "create_profile": "5413844214054166858"
+    },
+    "family_emoji": {
+        "married": "5222151792044843897",
+        "nevermarried": "5222208107656028259",
+        "havechildren": "5219822115884150876",
+        "havenochildren": "5222151792044843897"
+    },
+    "deepseek_enabled": false,
+    "deepseek_url": "https://chat.deepseek.com/",
+    "deepseek_profile_dir": "deepseek-profile",
+    "deepseek_timeout_sec": 180,
+    "deepseek_poll_sec": 15,
+    "deepseek_max_attempts": 3
+}

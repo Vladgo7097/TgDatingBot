@@ -1,5 +1,5 @@
 # telegram/keyboard.py
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 def get_admin_panel(is_super: bool = False):
     inline_keyboard = [

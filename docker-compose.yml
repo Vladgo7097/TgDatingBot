@@ -13,18 +13,42 @@ services:
     environment:
       TZ: Europe/Moscow
       BASE_PATH: "/usr/src/app/"
+      BOT_TOKEN: "${BOT_TOKEN:-}"
+      DATABASE_URL: "postgresql+psycopg://tgdating:tgdating@127.0.0.1:5432/tgdating"
+      DEEPSEEK_ENABLED: "${DEEPSEEK_ENABLED:-false}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: tgdating
+      POSTGRES_PASSWORD: tgdating
+      POSTGRES_DB: tgdating
+      TZ: Europe/Moscow
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tgdating -d tgdating"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     restart: unless-stopped
   elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.12.1
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.19.3
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false
       - ES_JAVA_OPTS=-Xms512m -Xmx512m
     ports:
-      - "9200:9200"
+      - "127.0.0.1:9200:9200"
     volumes:
       - esdata:/usr/share/elasticsearch/data
     restart: unless-stopped
 
 volumes:
   esdata:
+  pgdata:
