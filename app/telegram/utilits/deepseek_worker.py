@@ -85,9 +85,17 @@ async def review_with_browser(prompt: str) -> str:
                 timeout=config.DEEPSEEK_TIMEOUT_SEC * 1000,
             )
             box = page.get_by_role("textbox").first
+            try:
+                await box.wait_for(
+                    state="visible", timeout=config.DEEPSEEK_TIMEOUT_SEC * 1000
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"DeepSeek поле ввода недоступно (url={page.url}): {exc}"
+                ) from exc
             await box.fill(prompt)
             await box.press("Enter")
-            await page.wait_for_timeout(8000)
+            await page.wait_for_timeout(12000)
             return await page.locator("body").inner_text()
         finally:
             await context.close()
