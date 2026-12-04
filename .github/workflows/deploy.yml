@@ -8,7 +8,43 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tgdating
+          POSTGRES_PASSWORD: tgdating
+          POSTGRES_DB: tgdating_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tgdating -d tgdating_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+
+    env:
+      DATABASE_URL: postgresql+psycopg://tgdating:tgdating@127.0.0.1:5432/tgdating_test
+      BOT_TOKEN: 000000:TEST_TOKEN_ONLY
+      DEEPSEEK_ENABLED: "false"
+      BASE_PATH: ./app/
+
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run tests (must pass before deploy)
+        run: python -m pytest -q
+
       - name: Setup SSH key
         run: |
           mkdir -p ~/.ssh
