@@ -35,9 +35,47 @@ def test_city_from_location_uses_reverse_when_db_empty(monkeypatch):
 
 
 def test_parse_geocoding_response():
-    data = {"results": [{"name": "Киев", "latitude": 50.45, "longitude": 30.52}]}
+    data = {
+        "results": [
+            {
+                "name": "Киев",
+                "latitude": 50.45,
+                "longitude": 30.52,
+                "feature_code": "PPLC",
+            }
+        ]
+    }
     assert city_module._parse_geocoding(data, "Киев") == ("Киев", 50.45, 30.52)
     assert city_module._parse_geocoding({"results": []}, "Киев") is None
+
+
+def test_parse_geocoding_rejects_not_a_settlement():
+    base = {"name": "Подмосье", "latitude": 55.0, "longitude": 37.0}
+    for feature_code in ("ADM1", "ADM2", "PPLX", "PPLQ", "PPLH", "POI"):
+        data = {"results": [dict(base, feature_code=feature_code)]}
+        assert city_module._parse_geocoding(data, "Подмосье") is None
+    # Missing feature code is not a verified settlement either.
+    assert city_module._parse_geocoding({"results": [base]}, "Подмосье") is None
+
+
+def test_resolve_city_rejects_arbitrary_word(monkeypatch):
+    async def fake_fetch(query):
+        return None
+
+    monkeypatch.setattr(city_module, "_fetch_nominatim", fake_fetch)
+    assert asyncio.run(city_module.resolve_city("абракадабра")) is None
+    assert Store.city.get_by_norm("абракадабра") is None
+
+
+def test_parse_reverse_only_settlements():
+    def props(**kwargs):
+        return {"features": [{"properties": kwargs}]}
+
+    assert city_module._parse_reverse(props(city="Москва")) == "Москва"
+    assert city_module._parse_reverse(props(town="Посёлок")) == "Посёлок"
+    assert city_module._parse_reverse(props(village="Село")) == "Село"
+    assert city_module._parse_reverse(props(district="Тверской", name="Кремль")) is None
+    assert city_module._parse_reverse(props(name="Магазин")) is None
 
 
 def test_resolve_city_persists_coordinates(monkeypatch):

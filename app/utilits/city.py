@@ -14,6 +14,22 @@ _MIN_INTERVAL_SEC = 1.0
 _NEAREST_CACHE: dict[tuple[str, int], tuple[float, list[str]]] = {}
 _NEAREST_TTL_SEC = 600
 
+# GeoNames feature codes for real populated places only: cities, towns,
+# villages, urban-type settlements and other inhabited localities.
+# Everything else (regions, districts, POIs, abandoned/historical places,
+# parts of cities such as neighbourhoods) must be rejected.
+_SETTLEMENT_FEATURE_CODES = {
+    "PPLC",   # capital
+    "PPLA",   # seat of first-order administrative division
+    "PPLA2",  # seat of second-order administrative division
+    "PPLA3",  # seat of third-order administrative division
+    "PPLA4",  # seat of fourth-order administrative division
+    "PPLG",   # seat of government
+    "PPL",    # populated place
+    "PPLL",   # populated locality
+    "PPLF",   # farm village
+}
+
 
 def _norm_city(value: str) -> str:
     value = value.lower().strip().replace("ё", "е")
@@ -28,20 +44,22 @@ def normalize_city_key(value: str) -> str:
     return _norm_city(value)
 
 
-async def resolve_city(city: str) -> str:
+async def resolve_city(city: str) -> str | None:
+    """Return a real, geocoded settlement name or None for arbitrary words."""
     if not city:
-        return city
+        return None
     norm = _norm_city(city)
     if not norm:
-        return city.strip()
+        return None
 
+    # Only previously geocoded places get cached, so a cache hit is safe.
     cached = Store.city.get_by_norm(norm) or Store.city.get_by_name(city.strip())
     if cached:
         return cached.name
 
     result = await _fetch_nominatim(city)
     if not result:
-        return city.strip()
+        return None
 
     name, lat, lon = result
     Store.city.upsert(norm=norm, name=name, lat=lat, lon=lon)
@@ -89,13 +107,24 @@ def _parse_geocoding(data, fallback: str) -> tuple[str, float, float] | None:
     if not results or not isinstance(results[0], dict):
         return None
     item = results[0]
+
+    # Open-Meteo uses GeoNames feature codes. Accept only inhabited places:
+    # cities, towns, villages and urban-type settlements. Regions, districts,
+    # neighbourhoods, POIs and abandoned/historical places are not locations.
+    feature_code = str(item.get("feature_code") or "").upper()
+    if feature_code not in _SETTLEMENT_FEATURE_CODES:
+        return None
+
+    name = str(item.get("name") or "").strip()
+    if not name:
+        return None
+
     try:
         lat = float(item["latitude"])
         lon = float(item["longitude"])
     except (KeyError, TypeError, ValueError):
         return None
-    name = str(item.get("name") or fallback).strip()
-    return name or fallback.strip(), lat, lon
+    return name, lat, lon
 
 
 async def _geocode_once(query: str):
@@ -142,6 +171,26 @@ async def _fetch_nominatim(query: str) -> tuple[str, float, float] | None:
     return None
 
 
+def _parse_reverse(data) -> str | None:
+    """Extract a settlement name from Photon reverse-geocoding response."""
+    if not isinstance(data, dict):
+        return None
+    features = data.get("features") or []
+    if not features or not isinstance(features[0], dict):
+        return None
+    props = features[0].get("properties") or {}
+    # Only settlement fields. Never fall back to district/state/name — that
+    # would turn an arbitrary POI or administrative area into a "city".
+    name = (
+        props.get("city")
+        or props.get("town")
+        or props.get("village")
+        or props.get("hamlet")
+        or props.get("locality")
+    )
+    return name or None
+
+
 async def resolve_city_from_coords(lat: float, lon: float) -> str | None:
     """Reverse-geocoding координат через Nominatim, результат кэшируем в БД."""
     global _LAST_REQUEST_AT
@@ -166,20 +215,7 @@ async def resolve_city_from_coords(lat: float, lon: float) -> str | None:
                 data = await resp.json()
         _LAST_REQUEST_AT = time.monotonic()
 
-    if not isinstance(data, dict):
-        return None
-    features = data.get("features") or []
-    if not features or not isinstance(features[0], dict):
-        return None
-    props = features[0].get("properties") or {}
-    name = (
-        props.get("city")
-        or props.get("town")
-        or props.get("village")
-        or props.get("locality")
-        or props.get("district")
-        or props.get("name")
-    )
+    name = _parse_reverse(data)
     if not name:
         return None
 
