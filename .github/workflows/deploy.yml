@@ -42,6 +42,9 @@ jobs:
       - name: Install dev dependencies
         run: pip install -r requirements-dev.txt
 
+      - name: Prepare test config
+        run: cp tests/fixtures/config.test.json app/config.json
+
       - name: Run tests (must pass before deploy)
         run: python -m pytest -q
 
