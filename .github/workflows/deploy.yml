@@ -46,7 +46,15 @@ jobs:
         run: cp tests/fixtures/config.test.json app/config.json
 
       - name: Run tests (must pass before deploy)
-        run: python -m pytest -q
+        run: |
+          set +e
+          python -m pytest -q > pytest.log 2>&1
+          code=$?
+          cat pytest.log
+          if [ "$code" -ne 0 ]; then
+            echo "::error::PYTEST_FAILED $(tail -40 pytest.log | tr '\n' '|')"
+            exit "$code"
+          fi
 
       - name: Setup SSH key
         run: |
