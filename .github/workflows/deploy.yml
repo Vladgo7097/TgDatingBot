@@ -30,12 +30,4 @@ jobs:
             docker exec tgdatingbot-postgres-1 psql -U tgdating -d tgdating -c "SELECT id,ai_status,ai_verdict,left(ai_reason,200) FROM \"Complaints\" ORDER BY id DESC LIMIT 3;"
             echo "=== DEPLOY ==="
             /usr/local/bin/deploy-tgdating.sh
-          ' 2>&1 | tee remote-diagnostics.txt
-
-      - name: Save diagnostics to repo
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add remote-diagnostics.txt
-          git commit -m "chore: save remote diagnostics [skip ci]" || true
-          git push || true
+          ' 2>&1
