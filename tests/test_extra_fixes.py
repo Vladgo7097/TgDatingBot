@@ -1,5 +1,6 @@
 import asyncio
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 
 from store import Store
@@ -63,9 +64,12 @@ def test_complaint_limit_per_target():
             async def clear(self):
                 return None
 
-        before = Store.complaint.count_recent_by_target(TARGET, utc_now())
+        # Production counts complaints within a 1-hour window, not "since now":
+        # using bare utc_now() races with the INSERT timestamp and fails on UTC DBs.
+        since = utc_now() - timedelta(hours=1)
+        before = Store.complaint.count_recent_by_target(TARGET, since)
         asyncio.run(st_complaint_message(message, State()))
-        after = Store.complaint.count_recent_by_target(TARGET, utc_now())
+        after = Store.complaint.count_recent_by_target(TARGET, since)
 
         assert before == 5
         assert after == 5
