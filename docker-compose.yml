@@ -5,6 +5,12 @@ services:
       dockerfile: dockerfile
     container_name: app
     network_mode: host
+    # xvfb-run в этом образе зависает на ожидании SIGUSR1 от Xvfb, поэтому
+    # поднимаем виртуальный дисплей сами (нужен только при DEEPSEEK_ENABLED=true).
+    command: >
+      sh -c "Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+             sleep 1
+             DISPLAY=:99 exec python main.py"
     volumes:
       - ./app:/usr/src/app
 
