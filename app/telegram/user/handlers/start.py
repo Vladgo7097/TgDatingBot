@@ -19,18 +19,14 @@ from config import (
 )
 import config
 from store import Store
-from telegram.utilits.metrics import track
 from telegram.user.keyboards.main_menu import main_menu, start_continue_keyboard
 
 router = Router()
 
 
 def mark_first_start(user_id: int) -> bool:
-    """Count only the first /start per person, safely under concurrent updates."""
-    if not Store.start.mark_first(user_id):
-        return False
-    track("bot_starts", flush=True)
-    return True
+    """Count only the first /start per person, atomically with its metric."""
+    return Store.start.mark_first(user_id)
 
 OFFER_LINK = LEGAL_LINKS.get("offer", "")
 DATA_POLICY_LINK = LEGAL_LINKS.get("data_policy", "")
