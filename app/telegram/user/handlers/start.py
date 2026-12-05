@@ -26,10 +26,9 @@ router = Router()
 
 
 def mark_first_start(user_id: int) -> bool:
-    """Count only the first /start per person. Returns True if counted."""
-    if Store.start.count(user_id=user_id):
+    """Count only the first /start per person, safely under concurrent updates."""
+    if not Store.start.mark_first(user_id):
         return False
-    Store.start.create(user_id=user_id)
     track("bot_starts", flush=True)
     return True
 
