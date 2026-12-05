@@ -17,7 +17,8 @@ removed).
 from __future__ import annotations
 
 import sys
-from datetime import date
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import pandas as pd
@@ -76,22 +77,31 @@ def load_data() -> pd.DataFrame:
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     df = df.dropna(subset=["date"]).copy()
     for col in REQUIRED_COLUMNS[1:]:
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+        df[col] = pd.to_numeric(df[col], errors="raise")
+        if df[col].isna().any():
+            raise ValueError(f"Column {col!r} contains empty values")
         if (df[col] < 0).any():
             raise ValueError(f"Column {col!r} cannot contain negative values")
+        if ((df[col] % 1) != 0).any():
+            raise ValueError(f"Column {col!r} must contain whole numbers")
 
-    # One row per date is recommended. If there are several rows per date,
-    # total_users takes the last recorded value; daily event counters are summed.
-    df = df.sort_values("date")
+    # The collector writes cumulative database snapshots. Keep the last
+    # snapshot per date, then convert cumulative counters to daily increments.
+    # This prevents repeated report generation from multiplying event totals.
+    df = df.sort_values("date", kind="stable")
     df["date"] = df["date"].dt.normalize()
-    df = (
-        df.groupby("date", as_index=False)
-          .agg(
-              total_users=("total_users", "last"),
-              bot_starts=("bot_starts", "sum"),
-              blocked_users=("blocked_users", "sum"),
-          )
-    )
+    df = df.drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
+
+    for col in ("bot_starts", "blocked_users"):
+        cumulative = df[col].astype("int64")
+        daily = cumulative.diff()
+        if not daily.empty:
+            daily.iloc[0] = cumulative.iloc[0]
+        # A lower value means the counter was reset; use it as a new baseline.
+        reset = daily < 0
+        daily.loc[reset] = cumulative.loc[reset]
+        df[col] = daily.astype("int64")
+
     df["date"] = pd.to_datetime(df["date"])
     return df
 
@@ -258,7 +268,7 @@ def collect_from_db() -> None:
 
     metrics = Store.metrics.get_all()
     row = {
-        "date": date.today().isoformat(),
+        "date": datetime.now(ZoneInfo("Europe/Kyiv")).date().isoformat(),
         "total_users": int(Store.user.count()),
         "bot_starts": int(metrics.get("bot_starts", 0)),
         "blocked_users": int(metrics.get("bot_blocked", 0)),
