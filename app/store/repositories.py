@@ -140,6 +140,12 @@ class BotStartsRepository(Repository[BotStartTable]):
             )
             return True
 
+    def get_participant(self, user_id: int):
+        with Session(self.engine) as session:
+            return session.query(BotStartTable, UsersTable).outerjoin(
+                UsersTable, UsersTable.user_id == BotStartTable.user_id
+            ).filter(BotStartTable.user_id == user_id).first()
+
     def update_username(self, user_id: int, username: str | None) -> None:
         with Session(self.engine) as session:
             session.query(BotStartTable).filter(BotStartTable.user_id == user_id).update(
