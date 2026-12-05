@@ -26,6 +26,22 @@ MODERATION_LABELS = {
     "rejected": "🚫 Заблокирована",
 }
 
+# Кастомные эмодзи для карточки участника.
+EMOJI_ALL = "5413740297320440148"
+EMOJI_PROFILE = "5411126895620167819"
+EMOJI_NO_PROFILE = "5411532233158726966"
+EMOJI_DATE = "5436214375121691453"
+
+
+def _ce(emoji_id: str, fallback: str) -> str:
+    """Кастомное эмодзи в Rich Markdown."""
+    return f"![{fallback}](tg://emoji?id={emoji_id})"
+
+
+def _ce_html(emoji_id: str, fallback: str) -> str:
+    """Кастомное эмодзи в HTML-фолбэке."""
+    return f'<tg-emoji emoji-id="{emoji_id}">{escape(fallback)}</tg-emoji>'
+
 
 def _rich_safe(value) -> str:
     value = str(value or '—')
@@ -43,23 +59,26 @@ async def _send_rich_or_fallback(target, markdown: str, html_text: str, reply_ma
     except TelegramBadRequest:
         return await target.answer(html_text, parse_mode='HTML', reply_markup=reply_markup)
 
-def _rich_list_text(status, total, all_count, profile_count, pending_count, search, rows):
+def _rich_list_text(status, total, all_count, profile_count, search, rows):
     lines = [
         '## 👥 Участники',
         '_Управление анкетами и регистрациями_',
         '',
-        f'👤 Всего: **{all_count}**',
-        f'✅ С анкетой: **{profile_count}**',
-        f'📭 Без анкеты: **{all_count - profile_count}**',
-        f'⏳ На модерации: **{pending_count}**',
+        f'{_ce(EMOJI_ALL, "👤")} Всего: **{all_count}** · '
+        f'{_ce(EMOJI_PROFILE, "✅")} С анкетой: **{profile_count}** · '
+        f'{_ce(EMOJI_NO_PROFILE, "📭")} Без анкеты: **{all_count - profile_count}**',
         '',
         f'**Фильтр:** {FILTERS[status]} · **Найдено:** {total}',
     ]
     if search:
-        lines.append(f'🔎 Поиск: {search}')
-    lines.extend(['', '### Список участников'])
+        lines.append(f'🔎 Поиск: **{_rich_safe(search)}**')
+    lines.extend(['', '**Список участников**', ''])
     for participant, user in rows:
-        username = '@' + participant.username if participant.username else 'username не указан'
+        username = f"@{participant.username}" if participant.username else "без username"
+        created = (
+            participant.created_at.strftime("%d.%m.%Y")
+            if participant.created_at else "дата неизвестна"
+        )
         if not user:
             state = '📭 без анкеты'
         elif user.moderation_status == 'pending':
@@ -70,10 +89,13 @@ def _rich_list_text(status, total, all_count, profile_count, pending_count, sear
             state = '⏸ анкета выключена'
         else:
             state = '✅ активен'
-        lines.append(f'**{participant.user_id}** · {username}\\n{state}')
+        lines.append(
+            f'• **{participant.user_id}** · {_rich_safe(username)} · {state}\n'
+            f'  {_ce(EMOJI_DATE, "📅")} {created}'
+        )
     if not rows:
-        lines.append('_Ничего не найдено._')
-    return '\\n'.join(lines)
+        lines.append('_Ничего не найдено. Измените фильтр или поиск._')
+    return '\n'.join(lines)
 
 def _keyboard(status: str, page: int, total: int, rows):
     keyboard = [[
@@ -130,20 +152,25 @@ def _keyboard(status: str, page: int, total: int, rows):
             callback_data=f"admin:panel:participants:page:{status}:{page}",
         ),
     ])
+    keyboard.append([
+        InlineKeyboardButton(
+            text="🏠 В админ-панель",
+            callback_data="admin:panel:main",
+        ),
+    ])
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
 def _participant_list_text(status: str, page: int, total: int, all_count: int,
-                           profile_count: int, pending_count: int, search: str | None,
+                           profile_count: int, search: str | None,
                            rows) -> str:
     lines = [
         "👥 <b>Участники</b>",
         "<i>Управление анкетами и регистрациями</i>",
         "",
-        f"👤 Всего: <b>{all_count}</b>",
-        f"✅ С анкетой: <b>{profile_count}</b>",
-        f"📭 Без анкеты: <b>{all_count - profile_count}</b>",
-        f"⏳ На модерации: <b>{pending_count}</b>",
+        f"{_ce_html(EMOJI_ALL, '👤')} Всего: <b>{all_count}</b>",
+        f"{_ce_html(EMOJI_PROFILE, '✅')} С анкетой: <b>{profile_count}</b>",
+        f"{_ce_html(EMOJI_NO_PROFILE, '📭')} Без анкеты: <b>{all_count - profile_count}</b>",
         "",
         f"Фильтр: <b>{FILTERS[status]}</b> · Найдено: <b>{total}</b>",
     ]
@@ -153,7 +180,7 @@ def _participant_list_text(status: str, page: int, total: int, all_count: int,
     if rows:
         lines.append("<b>Список участников</b>")
         for participant, user in rows:
-            username = f"@{participant.username}" if participant.username else "username не указан"
+            username = f"@{participant.username}" if participant.username else "без username"
             created = (
                 participant.created_at.strftime("%d.%m.%Y")
                 if participant.created_at else "дата неизвестна"
@@ -170,7 +197,7 @@ def _participant_list_text(status: str, page: int, total: int, all_count: int,
                 state = "✅ активен"
             lines.append(
                 f"• <b>{escape(str(participant.user_id))}</b> · "
-                f"{escape(username)}\n  {state} · регистрация {created}"
+                f"{escape(username)}\n  {state} · {_ce_html(EMOJI_DATE, '📅')} {created}"
             )
     else:
         lines.append("Ничего не найдено. Попробуйте изменить фильтр или поисковый запрос.")
@@ -183,7 +210,6 @@ async def _show(target, state: FSMContext, status: str = "all", page: int = 0,
     search = data.get("participants_search")
     all_count = Store.start.count_participants()
     profile_count = Store.start.count_participants(status="profile")
-    pending_count = Store.user.count(moderation_status="pending")
     total = Store.start.count_participants(status=status, search=search)
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(max(0, page), pages - 1)
@@ -191,11 +217,11 @@ async def _show(target, state: FSMContext, status: str = "all", page: int = 0,
         status=status, search=search, limit=PAGE_SIZE, offset=page * PAGE_SIZE
     )
     text = _participant_list_text(
-        status, page, total, all_count, profile_count, pending_count, search, rows
+        status, page, total, all_count, profile_count, search, rows
     )
     markup = _keyboard(status, page, total, rows)
     rich_text = _rich_list_text(
-        status, total, all_count, profile_count, pending_count, search, rows
+        status, total, all_count, profile_count, search, rows
     )
     if edit:
         try:
@@ -284,31 +310,35 @@ async def participant_detail(callback: CallbackQuery):
         return
 
     participant, user = row
-    username = f"@{participant.username}" if participant.username else "не указан"
+    username = f"@{participant.username}" if participant.username else "без username"
     registered = (
         participant.created_at.strftime("%d.%m.%Y %H:%M")
         if participant.created_at else "неизвестно"
     )
-    buttons = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
+    buttons = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
             text="↩️ К списку участников",
             callback_data="admin:panel:participants",
-        ),
-    ]])
+        )],
+        [InlineKeyboardButton(
+            text="🏠 В админ-панель",
+            callback_data="admin:panel:main",
+        )],
+    ])
 
     if not user:
         rich = (
             "## 👤 Участник без анкеты\n\n"
             f"**🆔 ID:** {user_id}\n"
             f"**Username:** {_rich_safe(username)}\n"
-            f"**📅 Регистрация:** {registered}\n\n"
+            f"**{_ce(EMOJI_DATE, '📅')} Регистрация:** {registered}\n\n"
             "_У пользователя пока нет заполненной анкеты._"
         )
         fallback = (
             "👤 <b>Участник без анкеты</b>\n\n"
             f"🆔 ID: <code>{user_id}</code>\n"
             f"Username: {escape(username)}\n"
-            f"📅 Регистрация: {registered}\n\n"
+            f"{_ce_html(EMOJI_DATE, '📅')} Регистрация: {registered}\n\n"
             "У пользователя пока нет заполненной анкеты."
         )
         await _send_rich_or_fallback(callback.message, rich, fallback, buttons)
@@ -327,7 +357,7 @@ async def participant_detail(callback: CallbackQuery):
         f"**📍 Город:** {_rich_safe(user.city)}\n"
         f"**📋 Статус:** {moderation}\n"
         f"**👁 Анкета:** {enabled}\n"
-        f"**📅 Регистрация:** {registered}\n"
+        f"**{_ce(EMOJI_DATE, '📅')} Регистрация:** {registered}\n"
         f"**🧩 Версия анкеты:** {user.profile_version}"
     )
     fallback = (
@@ -339,7 +369,7 @@ async def participant_detail(callback: CallbackQuery):
         f"📍 Город: {escape(user.city or '—')}\n"
         f"📋 Статус: {moderation}\n"
         f"👁 Анкета: {enabled}\n"
-        f"📅 Регистрация: {registered}\n"
+        f"{_ce_html(EMOJI_DATE, '📅')} Регистрация: {registered}\n"
         f"🧩 Версия анкеты: {user.profile_version}"
     )
     await _send_rich_or_fallback(callback.message, rich, fallback, buttons)

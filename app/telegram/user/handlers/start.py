@@ -112,7 +112,7 @@ async def show_main_menu(callback: CallbackQuery) -> None:
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
-    mark_first_start(message.from_user.id, message.from_user.username)
+    mark_first_start(message.from_user.id, getattr(message.from_user, "username", None))
     # /start должен прервать незавершённый сценарий, иначе состояние анкеты
     # останется активным и перехватит следующие сообщения пользователя
     await state.clear()

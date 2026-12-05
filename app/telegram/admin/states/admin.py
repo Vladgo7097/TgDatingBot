@@ -6,10 +6,6 @@ class AdminManageStates(StatesGroup):
     waiting_remove_contact = State()
 
 
-class AdminModerationStates(StatesGroup):
-    waiting_reject_reason = State()
-
-
 class AdminComplaintStates(StatesGroup):
     waiting_ban_message = State()
 
