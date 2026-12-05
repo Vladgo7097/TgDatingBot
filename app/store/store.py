@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 from store.models import BaseTable
 from store.repositories import (
     BotStartsRepository,
+    BotForbiddenEventsRepository,
+    DashboardStatsRepository,
     UsersRepository,
     AdminRepository,
     AdminActionsRepository,
@@ -41,6 +43,8 @@ class Store:
         )
 
         self.start = BotStartsRepository(self.engine)
+        self.forbidden_event = BotForbiddenEventsRepository(self.engine)
+        self.dashboard_stats = DashboardStatsRepository(self.engine)
         self.user = UsersRepository(self.engine)
         self.admin = AdminRepository(self.engine)
         self.admin_action = AdminActionsRepository(self.engine)
