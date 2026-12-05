@@ -16,6 +16,7 @@ from store.models import (
     AnonAccessTable,
     RateLimitTable,
     BaseTable,
+    BotStartTable,
     ConsentTable,
     UsersTable,
     AdminTable,
@@ -106,6 +107,20 @@ class Repository(Generic[ModelT]):
             s.delete(obj)
             s.commit()
             return True
+
+
+class BotStartsRepository(Repository[BotStartTable]):
+    """Atomically register the first /start from a Telegram user."""
+
+    def mark_first(self, user_id: int) -> bool:
+        stmt = (
+            pg_insert(BotStartTable)
+            .values(user_id=user_id)
+            .on_conflict_do_nothing(index_elements=["user_id"])
+            .returning(BotStartTable.id)
+        )
+        with self.engine.begin() as conn:
+            return conn.execute(stmt).scalar_one_or_none() is not None
 
 
 class UsersRepository(Repository[UsersTable]):
@@ -925,16 +940,24 @@ class MetricsRepository(Repository[MetricTable]):
             self._pending = {}
         if not pending:
             return
-        with self.engine.begin() as conn:
-            for name, value in pending.items():
-                conn.execute(
-                    pg_insert(MetricTable)
-                    .values(name=name, value=value)
-                    .on_conflict_do_update(
-                        index_elements=["name"],
-                        set_={"value": MetricTable.value + value},
+        try:
+            with self.engine.begin() as conn:
+                for name, value in pending.items():
+                    conn.execute(
+                        pg_insert(MetricTable)
+                        .values(name=name, value=value)
+                        .on_conflict_do_update(
+                            index_elements=["name"],
+                            set_={"value": MetricTable.value + value},
+                        )
                     )
-                )
+        except Exception:
+            # Keep events in memory when PostgreSQL is temporarily unavailable.
+            # Merge with increments that arrived while the failed flush was running.
+            with self._lock:
+                for name, value in pending.items():
+                    self._pending[name] = self._pending.get(name, 0) + value
+            raise
 
     def get_all(self) -> Dict[str, int]:
         with self._lock:
