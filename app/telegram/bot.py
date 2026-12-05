@@ -14,7 +14,7 @@ from telegram.utilits.metrics import track
 async def on_forbidden(update, error) -> bool:
     """Bot was blocked by a user — count it for the goals dashboard."""
     if isinstance(error, TelegramForbiddenError):
-        track("bot_blocked")
+        track("bot_blocked", flush=True)
     return True
 
 

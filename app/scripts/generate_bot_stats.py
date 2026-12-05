@@ -141,15 +141,17 @@ def make_matplotlib_seaborn_panel(df: pd.DataFrame, path: Path) -> None:
     fig, ax = plt.subplots(figsize=(PANEL_W / 100, PANEL_H / 100), dpi=100)
     fig.patch.set_facecolor(COLORS["panel"])
     style_matplotlib_axis(ax)
-    sns.lineplot(data=df, x="date", y="total_users", marker="o", linewidth=3,
+    labels = df["date"].dt.strftime("%d.%m").tolist()
+    values = df["total_users"].astype(float).tolist()
+    sns.lineplot(x=labels, y=values, marker="o", linewidth=3,
                  color=COLORS["blue"], ax=ax)
-    ax.fill_between(df["date"], df["total_users"].astype(float),
-                    color=COLORS["blue"], alpha=0.12)
+    ax.fill_between(range(len(values)), values, color=COLORS["blue"], alpha=0.12)
+    ax.set_ylim(0, max(1, max(values) + 1))
     ax.set_title("Общее количество пользователей", color=COLORS["text"],
                  fontsize=15, weight="bold", loc="left", pad=16)
     ax.set_xlabel("Дата")
     ax.set_ylabel("Пользователи")
-    fig.autofmt_xdate(rotation=0)
+    ax.tick_params(axis="x", rotation=0)
     fig.tight_layout(pad=2.0)
     fig.savefig(path, facecolor=fig.get_facecolor(), dpi=100)
     plt.close(fig)
@@ -158,10 +160,11 @@ def make_matplotlib_seaborn_panel(df: pd.DataFrame, path: Path) -> None:
 def make_plotly_panel(df: pd.DataFrame, html_path: Path) -> None:
     """Plotly: daily /start activity, red. Saved as HTML for browser screenshot."""
     fig = go.Figure()
+    labels = df["date"].dt.strftime("%d.%m").tolist()
     fig.add_trace(go.Bar(
-        x=df["date"], y=df["bot_starts"], name="Команды /start",
+        x=labels, y=df["bot_starts"], name="Команды /start",
         marker_color=COLORS["red"],
-        hovertemplate="%{x|%d.%m.%Y}<br>/start: %{y}<extra></extra>",
+        hovertemplate="%{x}<br>/start: %{y}<extra></extra>",
     ))
     fig.update_layout(
         title={"text": "Запуски бота: команды /start", "x": 0.03,
@@ -201,7 +204,9 @@ def make_quickchart_panel(df: pd.DataFrame) -> bytes:
             },
             "scales": {
                 "x": {"ticks": {"color": COLORS["muted"]}, "grid": {"color": COLORS["grid"]}},
-                "y": {"beginAtZero": True, "ticks": {"color": COLORS["muted"]},
+                "y": {"beginAtZero": True,
+                      "suggestedMax": max(5, int(df["blocked_users"].max()) + 1),
+                      "ticks": {"color": COLORS["muted"], "stepSize": 1},
                       "grid": {"color": COLORS["grid"]}},
             },
         },
