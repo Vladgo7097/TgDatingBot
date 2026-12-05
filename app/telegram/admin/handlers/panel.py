@@ -1,9 +1,12 @@
 import asyncio
+from pathlib import Path
 
 from aiogram import Router, F
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message, CallbackQuery, FSInputFile
 from aiogram.fsm.context import FSMContext
+
+import config
 
 from telegram.admin.keyboards.main_menu import get_admin_panel
 from telegram.admin.handlers.admins import build_stats_text
@@ -42,6 +45,16 @@ async def cb_panel_stats(callback: CallbackQuery):
         build_stats_text(),
         reply_markup=get_admin_panel(_is_super_admin(callback.from_user.id)),
     )
+    chart = Path(config.BASE_PATH) / "scripts" / "telegram_stats.png"
+    if chart.is_file():
+        await callback.message.answer_photo(
+            FSInputFile(chart), caption="📊 Графики целей бота"
+        )
+    else:
+        await callback.message.answer(
+            "График ещё не сгенерирован: "
+            "python app/scripts/generate_bot_stats.py --from-db"
+        )
 
 
 @router.callback_query(F.data == "admin:panel:profiles")
