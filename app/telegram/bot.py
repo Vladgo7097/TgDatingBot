@@ -1,3 +1,5 @@
+import asyncio
+
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramForbiddenError
 
@@ -8,13 +10,17 @@ from telegram.user import setup_user_handlers
 from telegram.admin.handlers import setup_admin_handlers
 from telegram.middlewares.logging import UserActionLoggingMiddleware
 from telegram.middlewares.rate_limit import RateLimitMiddleware
-from telegram.utilits.metrics import track
+from store import Store
+import config
 
 
 async def on_forbidden(update, error) -> bool:
-    """Bot was blocked by a user — count it for the goals dashboard."""
+    """Record every Telegram Forbidden response as an anonymous 403 event."""
     if isinstance(error, TelegramForbiddenError):
-        track("bot_blocked", flush=True)
+        try:
+            await asyncio.to_thread(Store.forbidden_event.record)
+        except Exception as exc:
+            config.logger.error(f"[stats] Не удалось записать Telegram 403: {exc}")
     return True
 
 
