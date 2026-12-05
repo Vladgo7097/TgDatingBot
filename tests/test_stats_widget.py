@@ -31,6 +31,9 @@ def test_widget_state_is_valid_compact_json_under_telegram_limit():
     assert state["a"] == 108
     assert state["e"] == sum(_sample_stats()["forbidden"])
     assert len(state["x"]) == len(state["r"]) == len(state["z"]) == 30
+    all_time = json.loads(serialize_widget_state(_sample_stats(), "all"))
+    assert all_time["s"] == _sample_stats()["starts_total"]
+    assert all_time["e"] == _sample_stats()["forbidden_total"]
 
 
 def test_widget_state_rejects_unknown_period_and_mismatched_series():
