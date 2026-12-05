@@ -260,7 +260,8 @@ def build_stats_text() -> str:
         "📊 Наши цели:",
         f"всего пользователей: {Store.user.count()}",
         f"запусков /start: {int(metrics.get('bot_starts', 0))}",
-        f"блокировок бота: {int(metrics.get('bot_blocked', 0))}",
+        f"ошибок доступа Telegram (403): {int(metrics.get('bot_blocked', 0))}",
+        "Примечание: 403 — это ответы Forbidden на отправку, а не число уникальных людей, заблокировавших бота.",
         "",
         "Метрики бота:",
     ]
