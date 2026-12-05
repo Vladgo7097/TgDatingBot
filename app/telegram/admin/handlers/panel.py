@@ -12,7 +12,6 @@ from telegram.admin.keyboards.main_menu import get_admin_panel
 from telegram.admin.handlers.admins import build_stats_text
 from telegram.admin.states.admin import AdminManageStates, AdminBroadcastStates
 from telegram.utilits.tg_safe import safe_send
-from telegram.admin.handlers.moderation import send_next_profile, send_profiles_by_status
 from config import LIST_ADMIN_USER_ID
 from store import Store
 
@@ -38,6 +37,15 @@ async def admin_panel(message: Message):
     )
 
 
+@router.callback_query(F.data == "admin:panel:main")
+async def cb_panel_main(callback: CallbackQuery):
+    await callback.answer()
+    await callback.message.answer(
+        "Админ панель:",
+        reply_markup=get_admin_panel(_is_super_admin(callback.from_user.id)),
+    )
+
+
 @router.callback_query(F.data == "admin:panel:stats")
 async def cb_panel_stats(callback: CallbackQuery):
     await callback.answer()
@@ -55,25 +63,6 @@ async def cb_panel_stats(callback: CallbackQuery):
             "График ещё не сгенерирован: "
             "python app/scripts/generate_bot_stats.py --from-db"
         )
-
-
-@router.callback_query(F.data == "admin:panel:profiles")
-async def cb_panel_profiles(callback: CallbackQuery):
-    await callback.answer()
-    await callback.message.answer("Открываю модерацию анкет...")
-    await send_next_profile(callback.bot, callback.from_user.id)
-
-
-@router.callback_query(F.data == "admin:panel:profiles:approved")
-async def cb_panel_approved_profiles(callback: CallbackQuery):
-    await callback.answer()
-    await send_profiles_by_status(callback.bot, callback.from_user.id, "approved")
-
-
-@router.callback_query(F.data == "admin:panel:profiles:rejected")
-async def cb_panel_rejected_profiles(callback: CallbackQuery):
-    await callback.answer()
-    await send_profiles_by_status(callback.bot, callback.from_user.id, "rejected")
 
 
 @router.callback_query(F.data == "admin:panel:add_admin")

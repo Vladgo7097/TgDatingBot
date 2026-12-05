@@ -4,13 +4,20 @@ from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message
 
 import config
+from store import Store
 
 
 class UserActionLoggingMiddleware(BaseMiddleware):
     """Техническое логирование без текста сообщений и персональных данных."""
 
     async def __call__(self, handler, event, data):
-        user_id = getattr(getattr(event, "from_user", None), "id", None)
+        from_user = getattr(event, "from_user", None)
+        user_id = getattr(from_user, "id", None)
+        if user_id is not None:
+            try:
+                Store.start.update_username(user_id, getattr(from_user, "username", None))
+            except Exception:
+                config.logger.exception("Не удалось обновить username участника")
 
         if isinstance(event, Message):
             event_type = "message"

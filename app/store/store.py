@@ -64,6 +64,8 @@ class Store:
 
     def init_db(self) -> None:
         BaseTable.metadata.create_all(self.engine)
+        with self.engine.begin() as conn:
+            conn.execute(text('ALTER TABLE "BotStarts" ADD COLUMN IF NOT EXISTS username TEXT'))
         self._ensure_column(
             "moderation_status",
             "TEXT NOT NULL DEFAULT 'pending'",
