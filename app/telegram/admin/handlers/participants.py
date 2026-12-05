@@ -355,7 +355,17 @@ async def participant_detail(callback: CallbackQuery):
             await callback.message.answer_media_group(album)
 
     if user.text:
-        await callback.message.answer(
-            f"📝 <b>Описание анкеты</b>\n{escape(user.text)}",
-            parse_mode="HTML",
+        rich_description = (
+            "<b>📝 Описание анкеты</b>"
+            f"<blockquote expandable>{escape(user.text)}</blockquote>"
         )
+        try:
+            await callback.bot(SendRichMessage(
+                chat_id=callback.message.chat.id,
+                rich_message={"html": rich_description},
+            ))
+        except TelegramBadRequest:
+            await callback.message.answer(
+                f"📝 <b>Описание анкеты</b>\n{escape(user.text)}",
+                parse_mode="HTML",
+            )
