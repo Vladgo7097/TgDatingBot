@@ -24,6 +24,15 @@ from telegram.user.keyboards.main_menu import main_menu, start_continue_keyboard
 
 router = Router()
 
+
+def mark_first_start(user_id: int) -> bool:
+    """Count only the first /start per person. Returns True if counted."""
+    if Store.start.count(user_id=user_id):
+        return False
+    Store.start.create(user_id=user_id)
+    track("bot_starts", flush=True)
+    return True
+
 OFFER_LINK = LEGAL_LINKS.get("offer", "")
 DATA_POLICY_LINK = LEGAL_LINKS.get("data_policy", "")
 MAILINGS_LINK = LEGAL_LINKS.get("mailings", "")
@@ -108,7 +117,7 @@ async def show_main_menu(callback: CallbackQuery) -> None:
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
-    track("bot_starts", flush=True)
+    mark_first_start(message.from_user.id)
     # /start должен прервать незавершённый сценарий, иначе состояние анкеты
     # останется активным и перехватит следующие сообщения пользователя
     await state.clear()

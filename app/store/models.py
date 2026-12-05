@@ -20,6 +20,15 @@ class BaseTable(DeclarativeBase):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=sql_text("CURRENT_TIMESTAMP"))
     
+class BotStartTable(BaseTable):
+    """One row per user who pressed /start for the first time."""
+    __tablename__ = "BotStarts"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_botstarts_user_id"),
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 class UsersTable(BaseTable):
     __tablename__ = "Users"
 

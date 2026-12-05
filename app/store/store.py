@@ -4,8 +4,9 @@ from contextlib import contextmanager
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import Session
 
-from store.models import BaseTable
+from store.models import BaseTable, BotStartTable
 from store.repositories import (
+    Repository,
     UsersRepository,
     AdminRepository,
     AdminActionsRepository,
@@ -39,6 +40,7 @@ class Store:
             pool_recycle=1800,
         )
 
+        self.start = Repository(self.engine, BotStartTable)
         self.user = UsersRepository(self.engine)
         self.admin = AdminRepository(self.engine)
         self.admin_action = AdminActionsRepository(self.engine)

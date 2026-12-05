@@ -147,7 +147,7 @@ def make_matplotlib_seaborn_panel(df: pd.DataFrame, path: Path) -> None:
                  color=COLORS["blue"], ax=ax)
     ax.fill_between(range(len(values)), values, color=COLORS["blue"], alpha=0.12)
     ax.set_ylim(0, max(1, max(values) + 1))
-    ax.set_title("Общее количество пользователей", color=COLORS["text"],
+    ax.set_title("Люди в боте (создали анкету)", color=COLORS["text"],
                  fontsize=15, weight="bold", loc="left", pad=16)
     ax.set_xlabel("Дата")
     ax.set_ylabel("Пользователи")
@@ -323,7 +323,7 @@ def make_dashboard(df: pd.DataFrame, panels: list[Image.Image]) -> Image.Image:
     draw.rounded_rectangle((35, 25, width - 35, 135), radius=24,
                            fill=COLORS["panel"], outline=COLORS["border"], width=2)
     draw.text((70, 48), "СТАТИСТИКА TELEGRAM-БОТА", font=get_font(31, True), fill=COLORS["text"])
-    draw.text((70, 95), "Всего пользователей • запуски /start • блокировки бота",
+    draw.text((70, 95), "Всего людей в боте • запуски /start • блокировки бота",
               font=get_font(16), fill=COLORS["muted"])
     period = "Нет данных"
     if not df.empty:
@@ -340,7 +340,7 @@ def make_dashboard(df: pd.DataFrame, panels: list[Image.Image]) -> Image.Image:
     kpi_y, kpi_h, gap = 160, 145, 22
     kpi_w = (width - 2 * 35 - 2 * gap) // 3
     cards = [
-        ("Всего пользователей", total_users, COLORS["blue"], "Накопительный итог"),
+        ("Всего людей в боте", total_users, COLORS["blue"], "Прошли регистрацию и создали анкету"),
         ("Запуски /start", starts, COLORS["red"], "Сколько раз запустили бота"),
         ("Блокировки бота", blocked, COLORS["orange"], "Обнаруженные блокировки"),
     ]
@@ -355,7 +355,7 @@ def make_dashboard(df: pd.DataFrame, panels: list[Image.Image]) -> Image.Image:
         panel = panel.convert("RGB").resize((PANEL_W, PANEL_H), Image.Resampling.LANCZOS)
         canvas.paste(panel, (x, y))
 
-    draw.text((40, 1275), "Цвета: синий — все пользователи; красный — запуски /start; "
+    draw.text((40, 1275), "Цвета: синий — люди в боте (анкеты); красный — запуски /start; "
               "оранжевый — обнаруженные блокировки.",
               font=get_font(13), fill=COLORS["muted"])
     draw.text((40, 1310), "Важно: для динамики нужны ежедневные записи в CSV. "
@@ -398,7 +398,7 @@ def main() -> int:
 
     if df.empty:
         panels = [
-            placeholder_panel("Общее количество пользователей"),
+            placeholder_panel("Всего людей в боте (анкеты)"),
             placeholder_panel("Запуски бота: команды /start"),
             placeholder_panel("Обнаруженные блокировки", "Нет данных о попытках отправки и ошибках блокировки"),
         ]
