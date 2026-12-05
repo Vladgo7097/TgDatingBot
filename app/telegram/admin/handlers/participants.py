@@ -15,6 +15,7 @@ from aiogram.types import (
 
 from store import Store
 from telegram.admin.states.admin import AdminParticipantsStates
+from telegram.utilits.rich_messages import SendRichMessage
 
 router = Router()
 PAGE_SIZE = 8
@@ -25,6 +26,16 @@ MODERATION_LABELS = {
     "rejected": "🚫 Заблокирована",
 }
 
+
+async def _send_rich_or_fallback(target, markdown: str, html_text: str, reply_markup=None):
+    try:
+        return await target.bot(SendRichMessage(
+            chat_id=target.chat.id,
+            rich_message={'markdown': markdown},
+            reply_markup=reply_markup,
+        ))
+    except TelegramBadRequest:
+        return await target.answer(html_text, parse_mode='HTML', reply_markup=reply_markup)
 
 def _keyboard(status: str, page: int, total: int, rows):
     keyboard = [[
@@ -234,21 +245,40 @@ async def participant_detail(callback: CallbackQuery):
     ]])
 
     if not user:
-        summary = (
+        rich = (
+            "## 👤 Участник без анкеты\n\n"
+            f"**🆔 ID:** {user_id}\n"
+            f"**Username:** {escape(username)}\n"
+            f"**📅 Регистрация:** {registered}\n\n"
+            "_У пользователя пока нет заполненной анкеты._"
+        )
+        fallback = (
             "👤 <b>Участник без анкеты</b>\n\n"
             f"🆔 ID: <code>{user_id}</code>\n"
             f"Username: {escape(username)}\n"
             f"📅 Регистрация: {registered}\n\n"
             "У пользователя пока нет заполненной анкеты."
         )
-        await callback.message.answer(summary, parse_mode="HTML", reply_markup=buttons)
+        await _send_rich_or_fallback(callback.message, rich, fallback, buttons)
         return
 
     moderation = MODERATION_LABELS.get(
         user.moderation_status, escape(user.moderation_status or "неизвестно")
     )
     enabled = "включена" if user.is_enabled else "выключена"
-    summary = (
+    rich = (
+        "## 👤 Карточка участника\n\n"
+        f"**🆔 ID:** {user.user_id}\n"
+        f"**🔗 Username:** {escape(username)}\n"
+        f"**👤 Имя:** {escape(user.name or '—')}\n"
+        f"**🎂 Возраст:** {user.age if user.age is not None else '—'}\n"
+        f"**📍 Город:** {escape(user.city or '—')}\n"
+        f"**📋 Статус:** {moderation}\n"
+        f"**👁 Анкета:** {enabled}\n"
+        f"**📅 Регистрация:** {registered}\n"
+        f"**🧩 Версия анкеты:** {user.profile_version}"
+    )
+    fallback = (
         "👤 <b>Карточка участника</b>\n\n"
         f"🆔 ID: <code>{user.user_id}</code>\n"
         f"🔗 Username: {escape(username)}\n"
@@ -260,10 +290,7 @@ async def participant_detail(callback: CallbackQuery):
         f"📅 Регистрация: {registered}\n"
         f"🧩 Версия анкеты: {user.profile_version}"
     )
-    await callback.message.answer(
-        summary, parse_mode="HTML", reply_markup=buttons
-    )
-
+    await _send_rich_or_fallback(callback.message, rich, fallback, buttons)
     media = Store.media.list(user_id=user.user_id, limit=100)
     photos = [
         item for item in media
