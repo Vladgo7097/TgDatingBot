@@ -11,3 +11,5 @@ downloads/
 backups/
 deepseek-profile/
 .pytest_cache/
+app/scripts/telegram_stats.png
+app/scripts/chart_parts/

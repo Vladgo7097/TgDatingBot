@@ -260,7 +260,14 @@ async def cmd_stats(message: Message):
         await message.answer("Недостаточно прав")
         return
     metrics = Store.metrics.get_all()
-    lines = ["📊 Метрики бота:"]
+    lines = [
+        "📊 Наши цели:",
+        f"всего пользователей: {Store.user.count()}",
+        f"запусков /start: {int(metrics.get('bot_starts', 0))}",
+        f"блокировок бота: {int(metrics.get('bot_blocked', 0))}",
+        "",
+        "Метрики бота:",
+    ]
     if not metrics:
         lines.append("счётчиков пока нет")
     for name, value in sorted(metrics.items()):

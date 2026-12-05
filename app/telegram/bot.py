@@ -1,4 +1,5 @@
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramForbiddenError
 
 from config import BOT_TOKEN
 from telegram.storage import PostgresStorage
@@ -7,6 +8,14 @@ from telegram.user import setup_user_handlers
 from telegram.admin.handlers import setup_admin_handlers
 from telegram.middlewares.logging import UserActionLoggingMiddleware
 from telegram.middlewares.rate_limit import RateLimitMiddleware
+from telegram.utilits.metrics import track
+
+
+async def on_forbidden(update, error) -> bool:
+    """Bot was blocked by a user — count it for the goals dashboard."""
+    if isinstance(error, TelegramForbiddenError):
+        track("bot_blocked")
+    return True
 
 
 class DatingBot():
@@ -17,7 +26,8 @@ class DatingBot():
         self.dp.message.middleware(UserActionLoggingMiddleware())
         self.dp.callback_query.middleware(RateLimitMiddleware())
         self.dp.callback_query.middleware(UserActionLoggingMiddleware())
-        
+        self.dp.errors.register(on_forbidden)
+
         # Регистрируем пользовательские хендлеры
         user_router = setup_user_handlers()
         self.dp.include_router(user_router)

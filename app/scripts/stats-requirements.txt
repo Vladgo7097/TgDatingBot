@@ -1,0 +1,7 @@
+pandas>=2.2
+matplotlib>=3.9
+seaborn>=0.13
+plotly>=6.0
+requests>=2.32
+Pillow>=10.4
+playwright>=1.51
