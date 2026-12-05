@@ -4,14 +4,12 @@
 Only three numbers are used:
   - total users (blue)
   - /start commands = bot launches (red)
-  - detected bot blocks (orange)
+  - Telegram Forbidden (403) responses (orange)
 
 CSV columns: date,total_users,bot_starts,blocked_users
 
 The script can read the numbers straight from the bot database with
---from-db, or use an existing stats.csv. The dashboard/panel code is kept
-almost unchanged from the original generator (only the Stars block was
-removed).
+--from-db, or use an existing stats.csv. All charts are rendered locally with Matplotlib; no browser or chart API is required.
 """
 
 from __future__ import annotations
@@ -37,8 +35,7 @@ WORK_DIR = BASE_DIR / "chart_parts"
 COLORS = {
     "blue": "#3B82F6",
     "red": "#EF4444",
-    "green": "#22C55E",
-    "orange": "#F59E0B",
+        "orange": "#F59E0B",
     "background": "#0B1220",
     "panel": "#111C2E",
     "border": "#263750",
@@ -236,7 +233,7 @@ def make_dashboard(df: pd.DataFrame, panels: list[Image.Image]) -> Image.Image:
     cards = [
         ("Всего людей в боте", total_users, COLORS["blue"], "Прошли регистрацию и создали анкету"),
         ("Запуски /start", starts, COLORS["red"], "Уникальные первые запуски /start"),
-        ("Ошибки доступа Telegram (403)", blocked, COLORS["orange"], "Ошибки доступа Telegram (403)"),
+        ("Ошибки доступа (403)", blocked, COLORS["orange"], "Ответы Forbidden, не число людей"),
     ]
     for i, (title, value, color, subtitle) in enumerate(cards):
         draw_kpi(draw, 35 + i * (kpi_w + gap), kpi_y, kpi_w, kpi_h,
