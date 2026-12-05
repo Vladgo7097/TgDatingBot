@@ -15,7 +15,7 @@ from aiogram.types import (
 
 from store import Store
 from telegram.admin.states.admin import AdminParticipantsStates
-from telegram.utilits.rich_messages import SendRichMessage
+from telegram.utilits.rich_messages import EditRichMessageText, SendRichMessage
 
 router = Router()
 PAGE_SIZE = 8
@@ -36,6 +36,38 @@ async def _send_rich_or_fallback(target, markdown: str, html_text: str, reply_ma
         ))
     except TelegramBadRequest:
         return await target.answer(html_text, parse_mode='HTML', reply_markup=reply_markup)
+
+def _rich_list_text(status, total, all_count, profile_count, pending_count, search, rows):
+    lines = [
+        '## 👥 Участники',
+        '_Управление анкетами и регистрациями_',
+        '',
+        f'👤 Всего: **{all_count}**',
+        f'✅ С анкетой: **{profile_count}**',
+        f'📭 Без анкеты: **{all_count - profile_count}**',
+        f'⏳ На модерации: **{pending_count}**',
+        '',
+        f'**Фильтр:** {FILTERS[status]} · **Найдено:** {total}',
+    ]
+    if search:
+        lines.append(f'🔎 Поиск: {search}')
+    lines.extend(['', '### Список участников'])
+    for participant, user in rows:
+        username = '@' + participant.username if participant.username else 'username не указан'
+        if not user:
+            state = '📭 без анкеты'
+        elif user.moderation_status == 'pending':
+            state = '⏳ ожидает модерации'
+        elif user.moderation_status == 'rejected':
+            state = '🚫 заблокирован'
+        elif not user.is_enabled:
+            state = '⏸ анкета выключена'
+        else:
+            state = '✅ активен'
+        lines.append(f'**{participant.user_id}** · {username}\\n{state}')
+    if not rows:
+        lines.append('_Ничего не найдено._')
+    return '\\n'.join(lines)
 
 def _keyboard(status: str, page: int, total: int, rows):
     keyboard = [[
@@ -156,14 +188,28 @@ async def _show(target, state: FSMContext, status: str = "all", page: int = 0,
         status, page, total, all_count, profile_count, pending_count, search, rows
     )
     markup = _keyboard(status, page, total, rows)
+    rich_text = _rich_list_text(
+        status, total, all_count, profile_count, pending_count, search, rows
+    )
     if edit:
         try:
-            await target.edit_text(text, parse_mode="HTML", reply_markup=markup)
+            await target.bot(EditRichMessageText(
+                chat_id=target.chat.id,
+                message_id=target.message_id,
+                rich_message={"markdown": rich_text},
+                reply_markup=markup,
+            ))
             return
         except TelegramBadRequest as exc:
             if "message is not modified" in str(exc).lower():
                 return
-    await target.answer(text, parse_mode="HTML", reply_markup=markup)
+            try:
+                await target.edit_text(text, parse_mode="HTML", reply_markup=markup)
+                return
+            except TelegramBadRequest as fallback_exc:
+                if "message is not modified" in str(fallback_exc).lower():
+                    return
+    await _send_rich_or_fallback(target, rich_text, text, markup)
 
 
 @router.callback_query(F.data == "admin:panel:participants")
