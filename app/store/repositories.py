@@ -113,6 +113,7 @@ class BotStartsRepository(Repository[BotStartTable]):
     """Atomically register the first /start from a Telegram user."""
 
     def mark_first(self, user_id: int) -> bool:
+        """Insert the unique user row and increment the metric in one transaction."""
         stmt = (
             pg_insert(BotStartTable)
             .values(user_id=user_id)
@@ -120,7 +121,19 @@ class BotStartsRepository(Repository[BotStartTable]):
             .returning(BotStartTable.id)
         )
         with self.engine.begin() as conn:
-            return conn.execute(stmt).scalar_one_or_none() is not None
+            inserted_id = conn.execute(stmt).scalar_one_or_none()
+            if inserted_id is None:
+                return False
+
+            conn.execute(
+                pg_insert(MetricTable)
+                .values(name="bot_starts", value=1)
+                .on_conflict_do_update(
+                    index_elements=["name"],
+                    set_={"value": MetricTable.value + 1},
+                )
+            )
+            return True
 
 
 class UsersRepository(Repository[UsersTable]):
