@@ -6,6 +6,9 @@ from sqlalchemy.orm import Session
 
 from store.models import BaseTable
 from store.repositories import (
+    BotStartsRepository,
+    BotForbiddenEventsRepository,
+    DashboardStatsRepository,
     UsersRepository,
     AdminRepository,
     AdminActionsRepository,
@@ -39,6 +42,9 @@ class Store:
             pool_recycle=1800,
         )
 
+        self.start = BotStartsRepository(self.engine)
+        self.forbidden_event = BotForbiddenEventsRepository(self.engine)
+        self.dashboard_stats = DashboardStatsRepository(self.engine)
         self.user = UsersRepository(self.engine)
         self.admin = AdminRepository(self.engine)
         self.admin_action = AdminActionsRepository(self.engine)
@@ -292,6 +298,9 @@ class Store:
                 )
             )
             for index_name, table_name, columns in (
+                ("ix_users_created_at", "Users", "created_at"),
+                ("ix_botstarts_created_at", "BotStarts", "created_at"),
+                ("ix_botforbidden_created_at", "BotForbiddenEvents", "created_at"),
                 ("ix_views_user_created", "Views", "user_id, created_at"),
                 ("ix_swipes_target", "Swipes", "target_user_id"),
                 ("ix_users_moderation", "Users", "moderation_status"),

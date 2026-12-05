@@ -254,13 +254,17 @@ async def cmd_cancel_sub(message: Message):
     await message.answer("Подписка отменена." if ok else "Telegram не подтвердил отмену.")
 
 
-@router.message(Command("stats"))
-async def cmd_stats(message: Message):
-    if not _is_super_admin(message.from_user.id):
-        await message.answer("Недостаточно прав")
-        return
+def build_stats_text() -> str:
     metrics = Store.metrics.get_all()
-    lines = ["📊 Метрики бота:"]
+    lines = [
+        "📊 Наши цели:",
+        f"всего пользователей: {Store.user.count()}",
+        f"запусков /start: {int(metrics.get('bot_starts', 0))}",
+        f"ошибок доступа Telegram (403): {int(metrics.get('bot_blocked', 0))}",
+        "Примечание: 403 — это ответы Forbidden на отправку, а не число уникальных людей, заблокировавших бота.",
+        "",
+        "Метрики бота:",
+    ]
     if not metrics:
         lines.append("счётчиков пока нет")
     for name, value in sorted(metrics.items()):
@@ -269,7 +273,15 @@ async def cmd_stats(message: Message):
     moderation_pending = Store.user.count(moderation_status="pending")
     lines.append(f"outbox pending: {pending}")
     lines.append(f"на модерации: {moderation_pending}")
-    await message.answer("\n".join(lines))
+    return "\n".join(lines)
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message):
+    if not _is_super_admin(message.from_user.id):
+        await message.answer("Недостаточно прав")
+        return
+    await message.answer(build_stats_text())
 
 
 @router.message(AdminManageStates.waiting_add_contact)

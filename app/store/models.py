@@ -10,6 +10,7 @@ from sqlalchemy import (
     Text,
     ForeignKey,
     UniqueConstraint,
+    Index,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -20,8 +21,26 @@ class BaseTable(DeclarativeBase):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=sql_text("CURRENT_TIMESTAMP"))
     
+class BotStartTable(BaseTable):
+    """One row per user who pressed /start for the first time."""
+    __tablename__ = "BotStarts"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_botstarts_user_id"),
+        Index("ix_botstarts_created_at", "created_at"),
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class BotForbiddenEventTable(BaseTable):
+    """One anonymous row per Telegram Forbidden response detected by the bot."""
+
+    __tablename__ = "BotForbiddenEvents"
+    __table_args__ = (Index("ix_botforbidden_created_at", "created_at"),)
+
+
 class UsersTable(BaseTable):
     __tablename__ = "Users"
+    __table_args__ = (Index("ix_users_created_at", "created_at"),)
 
     # телеграм id
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)

@@ -3,7 +3,8 @@ import threading
 import time
 import uuid
 from typing import Type, TypeVar, Generic, Optional, List, Dict, Any
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from sqlalchemy import and_, func, or_, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
@@ -16,6 +17,8 @@ from store.models import (
     AnonAccessTable,
     RateLimitTable,
     BaseTable,
+    BotStartTable,
+    BotForbiddenEventTable,
     ConsentTable,
     UsersTable,
     AdminTable,
@@ -106,6 +109,197 @@ class Repository(Generic[ModelT]):
             s.delete(obj)
             s.commit()
             return True
+
+
+class BotStartsRepository(Repository[BotStartTable]):
+    """Atomically register the first /start from a Telegram user."""
+
+    def __init__(self, engine: Engine):
+        super().__init__(engine, BotStartTable)
+
+    def mark_first(self, user_id: int) -> bool:
+        """Insert the unique user row and increment the metric in one transaction."""
+        stmt = (
+            pg_insert(BotStartTable)
+            .values(user_id=user_id)
+            .on_conflict_do_nothing(index_elements=["user_id"])
+            .returning(BotStartTable.id)
+        )
+        with self.engine.begin() as conn:
+            inserted_id = conn.execute(stmt).scalar_one_or_none()
+            if inserted_id is None:
+                return False
+
+            conn.execute(
+                pg_insert(MetricTable)
+                .values(name="bot_starts", value=1)
+                .on_conflict_do_update(
+                    index_elements=["name"],
+                    set_={"value": MetricTable.value + 1},
+                )
+            )
+            return True
+
+
+class BotForbiddenEventsRepository(Repository[BotForbiddenEventTable]):
+    """Anonymous event log for detected Telegram 403 responses."""
+
+    def __init__(self, engine: Engine):
+        super().__init__(engine, BotForbiddenEventTable)
+
+    def record(self) -> None:
+        """Persist the event and lifetime counter atomically."""
+        stmt = pg_insert(MetricTable).values(name="bot_blocked", value=1)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["name"],
+            set_={"value": MetricTable.value + 1},
+        )
+        with self.engine.begin() as conn:
+            conn.execute(
+                pg_insert(BotForbiddenEventTable).values(created_at=utc_now())
+            )
+            conn.execute(stmt)
+
+
+class DashboardStatsRepository:
+    """Aggregated, timezone-aware data for the Telegram HTML statistics widget."""
+
+    TIMEZONE = ZoneInfo("Europe/Kyiv")
+    PERIODS = {"24h", "7d", "30d", "all"}
+
+    def __init__(self, engine: Engine):
+        self.engine = engine
+
+    @staticmethod
+    def _month_start(value: datetime) -> datetime:
+        return value.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+    @staticmethod
+    def _previous_month(value: datetime) -> datetime:
+        year = value.year
+        month = value.month - 1
+        if month == 0:
+            year -= 1
+            month = 12
+        return value.replace(
+            year=year, month=month, day=1,
+            hour=0, minute=0, second=0, microsecond=0,
+        )
+
+    def get_widget_stats(self, period: str) -> Dict[str, Any]:
+        if period not in self.PERIODS:
+            raise ValueError("Unsupported statistics period")
+
+        now_local = datetime.now(self.TIMEZONE)
+        if period == "24h":
+            grain = "hour"
+            last_bucket = now_local.replace(minute=0, second=0, microsecond=0)
+            buckets = [
+                last_bucket - timedelta(hours=offset)
+                for offset in reversed(range(24))
+            ]
+        elif period == "7d":
+            grain = "day"
+            first_day = now_local.replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ) - timedelta(days=6)
+            buckets = [first_day + timedelta(days=i) for i in range(7)]
+        elif period == "30d":
+            grain = "day"
+            first_day = now_local.replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ) - timedelta(days=29)
+            buckets = [first_day + timedelta(days=i) for i in range(30)]
+        else:
+            grain = "month"
+            first_month = self._month_start(now_local)
+            buckets = [first_month]
+            for _ in range(11):
+                buckets.insert(0, self._previous_month(buckets[0]))
+
+        start_utc = buckets[0].astimezone(timezone.utc).replace(tzinfo=None)
+        end_utc = now_local.astimezone(timezone.utc).replace(tzinfo=None)
+
+        # TIMESTAMP columns in this project store naive UTC values. Convert them
+        # to Kyiv local time in SQL before truncating into chart buckets.
+        def grouped_counts(session: Session, model: Type[BaseTable]) -> Dict[datetime, int]:
+            local_created_at = func.timezone(
+                "Europe/Kyiv", func.timezone("UTC", model.created_at)
+            )
+            bucket_expr = func.date_trunc(grain, local_created_at)
+            rows = (
+                session.query(bucket_expr.label("bucket"), func.count(model.id))
+                .filter(
+                    model.created_at >= start_utc,
+                    model.created_at < end_utc,
+                )
+                .group_by(bucket_expr)
+                .all()
+            )
+            result: Dict[datetime, int] = {}
+            for bucket, count in rows:
+                if isinstance(bucket, datetime):
+                    result[bucket.replace(tzinfo=None)] = int(count or 0)
+            return result
+
+        with Session(self.engine) as session:
+            total_users = int(
+                session.query(func.count(UsersTable.id)).scalar() or 0
+            )
+            approved_users = int(
+                session.query(func.count(UsersTable.id))
+                .filter(UsersTable.is_approved.is_(True))
+                .scalar() or 0
+            )
+            pending_users = int(
+                session.query(func.count(UsersTable.id))
+                .filter(UsersTable.moderation_status == "pending")
+                .scalar() or 0
+            )
+            starts_total = int(
+                session.query(func.count(BotStartTable.id)).scalar() or 0
+            )
+            forbidden_events_total = int(
+                session.query(func.count(BotForbiddenEventTable.id)).scalar() or 0
+            )
+            legacy_forbidden_total = int(
+                session.query(MetricTable.value)
+                .filter(MetricTable.name == "bot_blocked")
+                .scalar() or 0
+            )
+
+            profiles = grouped_counts(session, UsersTable)
+            starts = grouped_counts(session, BotStartTable)
+            forbidden = grouped_counts(session, BotForbiddenEventTable)
+
+        labels: list[str] = []
+        profile_values: list[int] = []
+        start_values: list[int] = []
+        forbidden_values: list[int] = []
+        for bucket in buckets:
+            key = bucket.replace(tzinfo=None)
+            if period == "24h":
+                labels.append(bucket.strftime("%H:%M"))
+            elif period == "all":
+                labels.append(bucket.strftime("%m.%y"))
+            else:
+                labels.append(bucket.strftime("%d.%m"))
+            profile_values.append(profiles.get(key, 0))
+            start_values.append(starts.get(key, 0))
+            forbidden_values.append(forbidden.get(key, 0))
+
+        return {
+            "updated_at": now_local.strftime("%d.%m.%Y %H:%M"),
+            "total_users": total_users,
+            "approved_users": approved_users,
+            "pending_users": pending_users,
+            "starts_total": starts_total,
+            "forbidden_total": max(legacy_forbidden_total, forbidden_events_total),
+            "profiles": profile_values,
+            "starts": start_values,
+            "forbidden": forbidden_values,
+            "labels": labels,
+        }
 
 
 class UsersRepository(Repository[UsersTable]):
@@ -925,16 +1119,24 @@ class MetricsRepository(Repository[MetricTable]):
             self._pending = {}
         if not pending:
             return
-        with self.engine.begin() as conn:
-            for name, value in pending.items():
-                conn.execute(
-                    pg_insert(MetricTable)
-                    .values(name=name, value=value)
-                    .on_conflict_do_update(
-                        index_elements=["name"],
-                        set_={"value": MetricTable.value + value},
+        try:
+            with self.engine.begin() as conn:
+                for name, value in pending.items():
+                    conn.execute(
+                        pg_insert(MetricTable)
+                        .values(name=name, value=value)
+                        .on_conflict_do_update(
+                            index_elements=["name"],
+                            set_={"value": MetricTable.value + value},
+                        )
                     )
-                )
+        except Exception:
+            # Keep events in memory when PostgreSQL is temporarily unavailable.
+            # Merge with increments that arrived while the failed flush was running.
+            with self._lock:
+                for name, value in pending.items():
+                    self._pending[name] = self._pending.get(name, 0) + value
+            raise
 
     def get_all(self) -> Dict[str, int]:
         with self._lock:
