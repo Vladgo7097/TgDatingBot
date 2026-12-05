@@ -131,12 +131,12 @@ async def participants_noop(callback: CallbackQuery):
 async def participant_detail(callback: CallbackQuery):
     await callback.answer()
     user_id = int(callback.data.rsplit(":", 1)[-1])
-    rows = Store.start.list_participants(search=str(user_id), limit=1)
-    if not rows:
+    row = Store.start.get_participant(user_id)
+    if not row:
         await callback.message.answer("Участник не найден.")
         return
 
-    participant, user = rows[0]
+    participant, user = row
     username = f"@{participant.username}" if participant.username else "не указан"
     registered = (
         participant.created_at.strftime("%d.%m.%Y %H:%M")
