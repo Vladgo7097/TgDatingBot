@@ -1,19 +1,27 @@
+from concurrent.futures import ThreadPoolExecutor
+
 from store import Store
-from telegram.user.handlers.start import mark_first_start
+from telegram.user.handlers import start as start_handlers
 
 
-def test_first_start_counted_once():
+def test_first_start_counted_once_under_concurrency(monkeypatch):
     uid = 999000777
     for row in Store.start.list(user_id=uid):
         Store.start.delete(row.id)
 
-    before = Store.metrics.get_all().get("bot_starts", 0)
-    assert mark_first_start(uid) is True
-    assert mark_first_start(uid) is False
+    tracked = []
+    monkeypatch.setattr(
+        start_handlers, "track", lambda name, **kwargs: tracked.append(name)
+    )
 
-    after = Store.metrics.get_all().get("bot_starts", 0)
-    assert after == before + 1
-    assert Store.start.count(user_id=uid) == 1
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(start_handlers.mark_first_start, [uid] * 8))
 
-    for row in Store.start.list(user_id=uid):
-        Store.start.delete(row.id)
+        assert results.count(True) == 1
+        assert results.count(False) == 7
+        assert tracked == ["bot_starts"]
+        assert Store.start.count(user_id=uid) == 1
+    finally:
+        for row in Store.start.list(user_id=uid):
+            Store.start.delete(row.id)
