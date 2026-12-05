@@ -44,7 +44,7 @@ footer{gap:9px}footer button{font-size:12px;padding:10px 16px}footer small{text-
 (function(){
   const W=window.TelegramWidget, $=s=>document.querySelector(s);
   let state=null, busy=false;
-  const labels={ "24h":"Последние 24 часа","7d":"Последние 7 дней","30d":"Последние 30 дней","all":"Последние 12 месяцев" };
+  const labels={ "24h":"Последние 24 часа","7d":"Последние 7 дней","30d":"Последние 30 дней","all":"График за 12 месяцев · итоги за всё время" };
   function parse(v){try{return v?JSON.parse(v):null}catch(e){return null}}
   function setText(id,v){$(id).textContent=String(v)}
   function draw(){
