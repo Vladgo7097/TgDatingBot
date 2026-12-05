@@ -144,6 +144,9 @@ class BotStartsRepository(Repository[BotStartTable]):
 class BotForbiddenEventsRepository(Repository[BotForbiddenEventTable]):
     """Anonymous event log for detected Telegram 403 responses."""
 
+    def __init__(self, engine: Engine):
+        super().__init__(engine, BotForbiddenEventTable)
+
     def record(self) -> None:
         """Persist the event and lifetime counter atomically."""
         stmt = pg_insert(MetricTable).values(name="bot_blocked", value=1)
