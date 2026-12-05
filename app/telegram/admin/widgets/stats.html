@@ -52,11 +52,12 @@ footer{gap:9px}footer button{font-size:12px;padding:10px 16px}footer small{text-
     ctx.clearRect(0,0,w,h);
     const a=state&&state.r||[],b=state&&state.z||[],x=state&&state.x||[];
     const max=Math.max(1,...a,...b),left=28,right=10,top=12,bottom=26;
-    ctx.font="18px system-ui";ctx.textAlign="right";ctx.fillStyle="var(--tg-theme-hint-color)";
+    const muted=getComputedStyle(document.body).getPropertyValue("--tg-theme-hint-color").trim()||"#888";
+    ctx.font="18px system-ui";ctx.textAlign="right";ctx.fillStyle=muted;
     for(let i=0;i<4;i++){let y=top+(h-top-bottom)*i/3;ctx.strokeStyle="rgba(128,128,128,.22)";ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(w-right,y);ctx.stroke();ctx.fillText(String(Math.round(max*(3-i)/3)),left-7,y+4)}
     function line(values,color){if(!values.length)return;ctx.strokeStyle=color;ctx.lineWidth=4;ctx.lineJoin="round";ctx.lineCap="round";ctx.beginPath();values.forEach((v,i)=>{let px=left+(w-left-right)*(values.length===1?.5:i/(values.length-1)),py=top+(h-top-bottom)*(1-v/max);if(i)ctx.lineTo(px,py);else ctx.moveTo(px,py)});ctx.stroke()}
     line(a,"#3995e8");line(b,"#9b82e8");
-    ctx.fillStyle="var(--tg-theme-hint-color)";ctx.font="17px system-ui";ctx.textAlign="center";
+    ctx.fillStyle=muted;ctx.font="17px system-ui";ctx.textAlign="center";
     [0,Math.floor((x.length-1)/2),x.length-1].forEach(i=>{if(i>=0&&x[i])ctx.fillText(x[i],left+(w-left-right)*(x.length===1?.5:i/(x.length-1)),h-5)});
   }
   function render(v){
@@ -73,7 +74,7 @@ footer{gap:9px}footer button{font-size:12px;padding:10px 16px}footer small{text-
     document.querySelectorAll("button").forEach(btn=>btn.disabled=true);
     W.request("period:"+period).then(answer=>{
       const next=parse(answer.result);
-      if(!next)throw new Error("EMPTY");
+      if(!next||next.error){setText("#status",next&&next.error==="forbidden"?"Нет доступа": "Не удалось получить статистику");return;}
       render(next);setText("#status","Данные из PostgreSQL");
     }).catch(err=>setText("#status","Ошибка обновления: "+(err.code||"FAILED"))).then(()=>{
       busy=false;document.querySelectorAll("button").forEach(btn=>btn.disabled=false);
