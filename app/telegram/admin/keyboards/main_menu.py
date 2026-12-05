@@ -4,6 +4,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 def get_admin_panel(is_super: bool = False):
     inline_keyboard = [
         [InlineKeyboardButton(text="👥 Участники", callback_data="admin:panel:participants")],
+        [InlineKeyboardButton(text="✨ Новые функции", callback_data="admin:panel:new_features")],
         [
                 InlineKeyboardButton(
                 text="✅ Модерация анкет", callback_data="admin:panel:profiles"
