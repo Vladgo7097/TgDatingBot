@@ -2,8 +2,16 @@ from html import escape
 from pathlib import Path
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
 
 from store import Store
 from telegram.admin.states.admin import AdminParticipantsStates
@@ -11,6 +19,11 @@ from telegram.admin.states.admin import AdminParticipantsStates
 router = Router()
 PAGE_SIZE = 8
 FILTERS = {"all": "Все", "profile": "С анкетой", "no_profile": "Без анкеты"}
+MODERATION_LABELS = {
+    "pending": "⏳ Ожидает модерации",
+    "approved": "✅ Одобрена",
+    "rejected": "🚫 Заблокирована",
+}
 
 
 def _keyboard(status: str, page: int, total: int, rows):
@@ -21,13 +34,24 @@ def _keyboard(status: str, page: int, total: int, rows):
         )
         for key, label in FILTERS.items()
     ]]
+
     for participant, user in rows:
         username = f"@{participant.username}" if participant.username else "без username"
-        profile_label = "анкета" if user else "без анкеты"
+        if not user:
+            state = "📝 без анкеты"
+        elif user.moderation_status == "pending":
+            state = "⏳ модерация"
+        elif user.moderation_status == "rejected":
+            state = "🚫 заблокирован"
+        elif not user.is_enabled:
+            state = "⏸ анкета выключена"
+        else:
+            state = "✅ активен"
         keyboard.append([InlineKeyboardButton(
-            text=f"{participant.user_id} · {username} · {profile_label}"[:64],
+            text=f"{'👤' if user else '📭'} {participant.user_id} · {username} · {state}"[:64],
             callback_data=f"admin:panel:participants:user:{participant.user_id}",
         )])
+
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     navigation = []
     if page > 0:
@@ -47,6 +71,12 @@ def _keyboard(status: str, page: int, total: int, rows):
     keyboard.append([
         InlineKeyboardButton(text="🔎 Поиск", callback_data="admin:panel:participants:search"),
         InlineKeyboardButton(
+            text="🧹 Сбросить поиск",
+            callback_data="admin:panel:participants:clear_search",
+        ),
+    ])
+    keyboard.append([
+        InlineKeyboardButton(
             text="🔄 Обновить",
             callback_data=f"admin:panel:participants:page:{status}:{page}",
         ),
@@ -54,35 +84,82 @@ def _keyboard(status: str, page: int, total: int, rows):
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
-async def _show(target, state: FSMContext, status: str = "all", page: int = 0):
+def _participant_list_text(status: str, page: int, total: int, all_count: int,
+                           profile_count: int, pending_count: int, search: str | None,
+                           rows) -> str:
+    lines = [
+        "👥 <b>Участники</b>",
+        "<i>Управление анкетами и регистрациями</i>",
+        "",
+        f"👤 Всего: <b>{all_count}</b>",
+        f"✅ С анкетой: <b>{profile_count}</b>",
+        f"📭 Без анкеты: <b>{all_count - profile_count}</b>",
+        f"⏳ На модерации: <b>{pending_count}</b>",
+        "",
+        f"Фильтр: <b>{FILTERS[status]}</b> · Найдено: <b>{total}</b>",
+    ]
+    if search:
+        lines.append(f"🔎 Поиск: <code>{escape(search)}</code>")
+    lines.append("")
+    if rows:
+        lines.append("<b>Список участников</b>")
+        for participant, user in rows:
+            username = f"@{participant.username}" if participant.username else "username не указан"
+            created = (
+                participant.created_at.strftime("%d.%m.%Y")
+                if participant.created_at else "дата неизвестна"
+            )
+            if not user:
+                state = "📭 без анкеты"
+            elif user.moderation_status == "pending":
+                state = "⏳ ожидает модерации"
+            elif user.moderation_status == "rejected":
+                state = "🚫 заблокирован"
+            elif not user.is_enabled:
+                state = "⏸ анкета выключена"
+            else:
+                state = "✅ активен"
+            lines.append(
+                f"• <b>{escape(str(participant.user_id))}</b> · "
+                f"{escape(username)}\n  {state} · регистрация {created}"
+            )
+    else:
+        lines.append("Ничего не найдено. Попробуйте изменить фильтр или поисковый запрос.")
+    return "\n".join(lines)
+
+
+async def _show(target, state: FSMContext, status: str = "all", page: int = 0,
+                *, edit: bool = False):
     data = await state.get_data()
     search = data.get("participants_search")
     all_count = Store.start.count_participants()
     profile_count = Store.start.count_participants(status="profile")
+    pending_count = Store.user.count(moderation_status="pending")
     total = Store.start.count_participants(status=status, search=search)
+    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = min(max(0, page), pages - 1)
     rows = Store.start.list_participants(
         status=status, search=search, limit=PAGE_SIZE, offset=page * PAGE_SIZE
     )
-    message = (
-        "👥 Участники\n"
-        f"Всего: {all_count}\n"
-        f"С анкетой: {profile_count}\n"
-        f"Без анкеты: {all_count - profile_count}\n"
-        f"Фильтр: {FILTERS[status]}\n"
-        f"Найдено: {total}"
+    text = _participant_list_text(
+        status, page, total, all_count, profile_count, pending_count, search, rows
     )
-    if search:
-        message += f"\nПоиск: {escape(search)}"
-    if not rows:
-        message += "\n\nНичего не найдено."
-    await target.answer(message, reply_markup=_keyboard(status, page, total, rows))
+    markup = _keyboard(status, page, total, rows)
+    if edit:
+        try:
+            await target.edit_text(text, parse_mode="HTML", reply_markup=markup)
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+    await target.answer(text, parse_mode="HTML", reply_markup=markup)
 
 
 @router.callback_query(F.data == "admin:panel:participants")
 async def open_participants(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     await state.update_data(participants_search=None)
-    await _show(callback.message, state)
+    await _show(callback.message, state, edit=True)
 
 
 @router.callback_query(F.data.startswith("admin:panel:participants:filter:"))
@@ -90,7 +167,7 @@ async def filter_participants(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     status = callback.data.rsplit(":", 1)[-1]
     if status in FILTERS:
-        await _show(callback.message, state, status=status)
+        await _show(callback.message, state, status=status, edit=True)
 
 
 @router.callback_query(F.data.startswith("admin:panel:participants:page:"))
@@ -101,14 +178,21 @@ async def page_participants(callback: CallbackQuery, state: FSMContext):
         return
     status, page = parts[4], int(parts[5])
     if status in FILTERS:
-        await _show(callback.message, state, status=status, page=max(0, page))
+        await _show(callback.message, state, status=status, page=max(0, page), edit=True)
 
 
 @router.callback_query(F.data == "admin:panel:participants:search")
 async def start_search(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     await state.set_state(AdminParticipantsStates.waiting_search)
-    await callback.message.answer("Отправьте Telegram ID или username для поиска.")
+    await callback.message.answer("🔎 Отправьте Telegram ID или username для поиска.")
+
+
+@router.callback_query(F.data == "admin:panel:participants:clear_search")
+async def clear_search(callback: CallbackQuery, state: FSMContext):
+    await callback.answer("Поиск сброшен")
+    await state.update_data(participants_search=None)
+    await _show(callback.message, state, edit=True)
 
 
 @router.message(AdminParticipantsStates.waiting_search)
@@ -142,37 +226,63 @@ async def participant_detail(callback: CallbackQuery):
         participant.created_at.strftime("%d.%m.%Y %H:%M")
         if participant.created_at else "неизвестно"
     )
+    buttons = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="↩️ К списку участников",
+            callback_data="admin:panel:participants",
+        ),
+    ]])
+
     if not user:
-        await callback.message.answer(
-            f"👤 Участник без анкеты\nID: <code>{user_id}</code>\n"
-            f"Username: {escape(username)}\nРегистрация: {registered}",
-            parse_mode="HTML",
+        summary = (
+            "👤 <b>Участник без анкеты</b>\n\n"
+            f"🆔 ID: <code>{user_id}</code>\n"
+            f"Username: {escape(username)}\n"
+            f"📅 Регистрация: {registered}\n\n"
+            "У пользователя пока нет заполненной анкеты."
         )
+        await callback.message.answer(summary, parse_mode="HTML", reply_markup=buttons)
         return
 
-    summary = (
-        "👤 <b>Карточка участника</b>\n"
-        f"ID: <code>{user.user_id}</code>\n"
-        f"Username: {escape(username)}\n"
-        f"Имя: {escape(user.name or '—')}\n"
-        f"Возраст: {user.age if user.age is not None else '—'}\n"
-        f"Город: {escape(user.city or '—')}\n"
-        f"Анкета: {'включена' if user.is_enabled else 'выключена'}\n"
-        f"Модерация: {escape(user.moderation_status or '—')}\n"
-        f"Регистрация: {registered}"
+    moderation = MODERATION_LABELS.get(
+        user.moderation_status, escape(user.moderation_status or "неизвестно")
     )
+    enabled = "включена" if user.is_enabled else "выключена"
+    summary = (
+        "👤 <b>Карточка участника</b>\n\n"
+        f"🆔 ID: <code>{user.user_id}</code>\n"
+        f"🔗 Username: {escape(username)}\n"
+        f"👤 Имя: {escape(user.name or '—')}\n"
+        f"🎂 Возраст: {user.age if user.age is not None else '—'}\n"
+        f"📍 Город: {escape(user.city or '—')}\n"
+        f"📋 Статус: {moderation}\n"
+        f"👁 Анкета: {enabled}\n"
+        f"📅 Регистрация: {registered}\n"
+        f"🧩 Версия анкеты: {user.profile_version}"
+    )
+    await callback.message.answer(
+        summary, parse_mode="HTML", reply_markup=buttons
+    )
+
     media = Store.media.list(user_id=user.user_id, limit=100)
-    photo = next((
+    photos = [
         item for item in media
         if item.profile_version == user.profile_version
         and Path(item.path).is_file()
         and Path(item.path).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-    ), None)
-    if photo:
-        await callback.message.answer_photo(
-            FSInputFile(photo.path), caption=summary, parse_mode="HTML"
-        )
-    else:
-        await callback.message.answer(summary, parse_mode="HTML")
+    ]
+    if photos:
+        album = [
+            InputMediaPhoto(media=FSInputFile(item.path))
+            for item in photos[:10]
+        ]
+        if len(album) == 1:
+            await callback.message.answer_photo(album[0].media)
+        else:
+            await callback.message.answer_media_group(album)
+
     if user.text:
-        await callback.message.answer(escape(user.text), parse_mode="HTML")
+        await callback.message.answer(
+            f"📝 <b>Описание анкеты</b>\n{escape(user.text)}",
+            parse_mode="HTML",
+        )
