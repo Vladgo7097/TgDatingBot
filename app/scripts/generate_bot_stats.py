@@ -30,8 +30,7 @@ CSV_PATH = BASE_DIR / "stats.csv"
 OUTPUT_PATH = BASE_DIR / "telegram_stats.png"
 WORK_DIR = BASE_DIR / "chart_parts"
 
-# Palette requested: blue = total users, red = bot starts, green = Stars.
-# Blocked users use orange so they remain distinct from starts.
+# Blue = registered profiles, red = first /start events, orange = Telegram 403 responses.
 COLORS = {
     "blue": "#3B82F6",
     "red": "#EF4444",
