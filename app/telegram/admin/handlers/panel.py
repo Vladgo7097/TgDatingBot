@@ -6,6 +6,7 @@ from aiogram.types import Message, CallbackQuery
 from aiogram.fsm.context import FSMContext
 
 from telegram.admin.keyboards.main_menu import get_admin_panel
+from telegram.admin.handlers.admins import build_stats_text
 from telegram.admin.states.admin import AdminManageStates, AdminBroadcastStates
 from telegram.utilits.tg_safe import safe_send
 from telegram.admin.handlers.moderation import send_next_profile, send_profiles_by_status
@@ -31,6 +32,15 @@ async def admin_panel(message: Message):
     await message.answer(
         "Админ панель:",
         reply_markup=get_admin_panel(is_super),
+    )
+
+
+@router.callback_query(F.data == "admin:panel:stats")
+async def cb_panel_stats(callback: CallbackQuery):
+    await callback.answer()
+    await callback.message.answer(
+        build_stats_text(),
+        reply_markup=get_admin_panel(_is_super_admin(callback.from_user.id)),
     )
 
 

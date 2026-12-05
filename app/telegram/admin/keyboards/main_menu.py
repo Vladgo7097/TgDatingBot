@@ -33,6 +33,11 @@ def get_admin_panel(is_super: bool = False):
                 text="📨 Создать рассылку", callback_data="admin:panel:create_thread"
             )
         ],
+        [
+            InlineKeyboardButton(
+                text="📊 Статистика", callback_data="admin:panel:stats"
+            )
+        ],
     ]
     
     if is_super:
