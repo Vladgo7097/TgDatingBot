@@ -29,6 +29,12 @@ class BotStartTable(BaseTable):
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
+class BotForbiddenEventTable(BaseTable):
+    """One anonymous row per Telegram Forbidden response detected by the bot."""
+
+    __tablename__ = "BotForbiddenEvents"
+
+
 class UsersTable(BaseTable):
     __tablename__ = "Users"
 
