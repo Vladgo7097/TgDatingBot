@@ -16,21 +16,15 @@ removed).
 
 from __future__ import annotations
 
-import json
 import sys
 from datetime import date
 from pathlib import Path
-from typing import Optional
 
 import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import seaborn as sns
-import plotly.graph_objects as go
-import requests
 from PIL import Image, ImageDraw, ImageFont
-from playwright.sync_api import sync_playwright
 
 BASE_DIR = Path(__file__).resolve().parent
 CSV_PATH = BASE_DIR / "stats.csv"
@@ -136,173 +130,63 @@ def style_matplotlib_axis(ax) -> None:
         spine.set_color(COLORS["border"])
 
 
-def make_matplotlib_seaborn_panel(df: pd.DataFrame, path: Path) -> None:
-    """Seaborn + Matplotlib: cumulative total users, blue."""
+def make_line_panel(
+    df: pd.DataFrame,
+    path: Path,
+    *,
+    column: str,
+    title: str,
+    color: str,
+    ylabel: str,
+) -> None:
+    """Render a local Matplotlib line chart without browser or network services."""
     fig, ax = plt.subplots(figsize=(PANEL_W / 100, PANEL_H / 100), dpi=100)
     fig.patch.set_facecolor(COLORS["panel"])
     style_matplotlib_axis(ax)
+
     labels = df["date"].dt.strftime("%d.%m").tolist()
-    values = df["total_users"].astype(float).tolist()
-    sns.lineplot(x=labels, y=values, marker="o", linewidth=3,
-                 color=COLORS["blue"], ax=ax)
-    ax.fill_between(range(len(values)), values, color=COLORS["blue"], alpha=0.12)
-    ax.set_ylim(0, max(1, max(values) + 1))
-    ax.set_title("Люди в боте (создали анкету)", color=COLORS["text"],
-                 fontsize=15, weight="bold", loc="left", pad=16)
+    values = df[column].astype(float).tolist()
+    x_values = list(range(len(labels)))
+    ax.plot(x_values, values, marker="o", linewidth=3, color=color)
+    ax.fill_between(x_values, values, color=color, alpha=0.12)
+    ax.set_xticks(x_values, labels)
+    ax.set_ylim(0, max(1, max(values, default=0) + 1))
+    ax.set_title(title, color=COLORS["text"], fontsize=15,
+                 weight="bold", loc="left", pad=16)
     ax.set_xlabel("Дата")
-    ax.set_ylabel("Пользователи")
-    ax.tick_params(axis="x", rotation=0)
+    ax.set_ylabel(ylabel)
     fig.tight_layout(pad=2.0)
     fig.savefig(path, facecolor=fig.get_facecolor(), dpi=100)
     plt.close(fig)
 
 
-def make_plotly_panel(df: pd.DataFrame, html_path: Path) -> None:
-    """Plotly: daily /start activity, red. Saved as HTML for browser screenshot."""
-    fig = go.Figure()
+def make_bar_panel(
+    df: pd.DataFrame,
+    path: Path,
+    *,
+    column: str,
+    title: str,
+    color: str,
+    ylabel: str,
+) -> None:
+    """Render a local daily-event bar chart using Matplotlib only."""
+    fig, ax = plt.subplots(figsize=(PANEL_W / 100, PANEL_H / 100), dpi=100)
+    fig.patch.set_facecolor(COLORS["panel"])
+    style_matplotlib_axis(ax)
+
     labels = df["date"].dt.strftime("%d.%m").tolist()
-    fig.add_trace(go.Bar(
-        x=labels, y=df["bot_starts"], name="Команды /start",
-        marker_color=COLORS["red"],
-        hovertemplate="%{x}<br>/start: %{y}<extra></extra>",
-    ))
-    fig.update_layout(
-        title={"text": "Запуски бота: команды /start", "x": 0.03,
-                "font": {"color": COLORS["text"], "size": 19}},
-        paper_bgcolor=COLORS["panel"], plot_bgcolor=COLORS["panel"],
-        font={"color": COLORS["muted"], "family": "Arial"},
-        margin={"l": 65, "r": 25, "t": 75, "b": 55},
-        xaxis={"title": "Дата", "gridcolor": COLORS["grid"], "zerolinecolor": COLORS["grid"]},
-        yaxis={"title": "Команды /start", "gridcolor": COLORS["grid"], "zerolinecolor": COLORS["grid"]},
-        showlegend=False,
-        width=PANEL_W,
-        height=PANEL_H,
-    )
-    fig.write_html(html_path, include_plotlyjs=True, full_html=True,
-                   config={"displayModeBar": False, "responsive": False})
-
-
-def make_quickchart_panel(df: pd.DataFrame) -> bytes:
-    """Chart.js via QuickChart: daily blocked-user detections, orange."""
-    chart_config = {
-        "type": "bar",
-        "data": {
-            "labels": df["date"].dt.strftime("%d.%m").tolist(),
-            "datasets": [{
-                "label": "Заблокировали бота (обнаружено)",
-                "data": df["blocked_users"].astype(int).tolist(),
-                "backgroundColor": COLORS["orange"],
-                "borderRadius": 5,
-            }],
-        },
-        "options": {
-            "responsive": False,
-            "plugins": {
-                "legend": {"labels": {"color": COLORS["text"]}},
-                "title": {"display": True, "text": "Обнаруженные блокировки", "color": COLORS["text"],
-                          "font": {"size": 18}},
-            },
-            "scales": {
-                "x": {"ticks": {"color": COLORS["muted"]}, "grid": {"color": COLORS["grid"]}},
-                "y": {"beginAtZero": True,
-                      "suggestedMax": max(5, int(df["blocked_users"].max()) + 1),
-                      "ticks": {"color": COLORS["muted"], "stepSize": 1},
-                      "grid": {"color": COLORS["grid"]}},
-            },
-        },
-    }
-    response = requests.post(
-        "https://quickchart.io/chart",
-        json={
-            "version": "4", "format": "png", "width": PANEL_W, "height": PANEL_H,
-            "devicePixelRatio": 1, "backgroundColor": COLORS["panel"],
-            "chart": chart_config,
-        },
-        timeout=30,
-    )
-    response.raise_for_status()
-    if not response.headers.get("content-type", "").startswith("image/"):
-        raise RuntimeError("QuickChart returned a non-image response")
-    return response.content
-
-
-def make_echarts_html(df: pd.DataFrame, html_path: Path) -> None:
-    """Create the ECharts Stars panel; Playwright will render it to PNG."""
-    labels = df["date"].dt.strftime("%d.%m").tolist()
-    amount = df["stars_amount"].astype(float).tolist()
-    count = df["stars_payments"].astype(int).tolist()
-    option = {
-        "backgroundColor": COLORS["panel"],
-        "title": {"text": "Оплаты Telegram Stars", "left": 25, "top": 18,
-                  "textStyle": {"color": COLORS["text"], "fontSize": 19}},
-        "tooltip": {"trigger": "axis"},
-        "legend": {"top": 52, "left": 25, "textStyle": {"color": COLORS["muted"]},
-                   "data": ["Получено Stars", "Количество оплат"]},
-        "grid": {"left": 72, "right": 70, "top": 100, "bottom": 60},
-        "xAxis": {"type": "category", "data": labels,
-                  "axisLabel": {"color": COLORS["muted"]},
-                  "axisLine": {"lineStyle": {"color": COLORS["border"]}}},
-        "yAxis": [
-            {"type": "value", "name": "Stars", "axisLabel": {"color": COLORS["muted"]},
-             "splitLine": {"lineStyle": {"color": COLORS["grid"]}}},
-            {"type": "value", "name": "Оплаты", "axisLabel": {"color": COLORS["muted"]},
-             "splitLine": {"show": False}},
-        ],
-        "series": [
-            {"name": "Получено Stars", "type": "line", "smooth": True,
-             "data": amount, "symbolSize": 7,
-             "lineStyle": {"width": 3, "color": COLORS["green"]},
-             "itemStyle": {"color": COLORS["green"]},
-             "areaStyle": {"color": COLORS["green"], "opacity": 0.12}},
-            {"name": "Количество оплат", "type": "bar", "yAxisIndex": 1,
-             "data": count, "barWidth": 12,
-             "itemStyle": {"color": COLORS["green"], "opacity": 0.4}},
-        ],
-    }
-    # JSON is embedded safely in the page; </script> is escaped defensively.
-    option_json = json.dumps(option, ensure_ascii=False).replace("</", "<\\/")
-    html = f"""<!doctype html><html><head><meta charset='utf-8'>
-    <style>html,body{{margin:0;width:{PANEL_W}px;height:{PANEL_H}px;background:{COLORS['panel']};overflow:hidden;}}
-    #chart{{width:{PANEL_W}px;height:{PANEL_H}px;}}</style>
-    <script src='https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js'></script>
-    </head><body><div id='chart'></div><script>
-    const chart = echarts.init(document.getElementById('chart'), null, {{renderer:'canvas',width:{PANEL_W},height:{PANEL_H}}});
-    chart.setOption({option_json});
-    </script></body></html>"""
-    html_path.write_text(html, encoding="utf-8")
-
-
-def render_html_panels(plotly_html: Path, echarts_html: Path,
-                       plotly_png: Path, echarts_png: Path) -> None:
-    """Render Plotly and ECharts HTML panels to PNG using headless Chromium."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
-            page = browser.new_page(viewport={"width": PANEL_W, "height": PANEL_H},
-                                    device_scale_factor=1)
-            page.goto(plotly_html.resolve().as_uri(), wait_until="load", timeout=60000)
-            page.wait_for_selector(".plotly-graph-div", timeout=30000)
-            page.screenshot(path=str(plotly_png), full_page=True)
-
-            page.goto(echarts_html.resolve().as_uri(), wait_until="load", timeout=60000)
-            page.wait_for_function("window.echarts && document.querySelector('#chart canvas')", timeout=30000)
-            page.screenshot(path=str(echarts_png), full_page=True)
-        finally:
-            browser.close()
-
-
-def render_plotly_only(plotly_html: Path, plotly_png: Path) -> None:
-    """Render only the /start panel; the Stars/ECharts panel is not needed."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
-            page = browser.new_page(viewport={"width": PANEL_W, "height": PANEL_H},
-                                    device_scale_factor=1)
-            page.goto(plotly_html.resolve().as_uri(), wait_until="load", timeout=60000)
-            page.wait_for_selector(".plotly-graph-div", timeout=30000)
-            page.screenshot(path=str(plotly_png), full_page=True)
-        finally:
-            browser.close()
+    values = df[column].astype(int).tolist()
+    x_values = list(range(len(labels)))
+    ax.bar(x_values, values, color=color, width=0.65)
+    ax.set_xticks(x_values, labels)
+    ax.set_ylim(0, max(1, max(values, default=0) + 1))
+    ax.set_title(title, color=COLORS["text"], fontsize=15,
+                 weight="bold", loc="left", pad=16)
+    ax.set_xlabel("Дата")
+    ax.set_ylabel(ylabel)
+    fig.tight_layout(pad=2.0)
+    fig.savefig(path, facecolor=fig.get_facecolor(), dpi=100)
+    plt.close(fig)
 
 
 def draw_kpi(draw: ImageDraw.ImageDraw, x: int, y: int, w: int, h: int,
@@ -323,7 +207,7 @@ def make_dashboard(df: pd.DataFrame, panels: list[Image.Image]) -> Image.Image:
     draw.rounded_rectangle((35, 25, width - 35, 135), radius=24,
                            fill=COLORS["panel"], outline=COLORS["border"], width=2)
     draw.text((70, 48), "СТАТИСТИКА TELEGRAM-БОТА", font=get_font(31, True), fill=COLORS["text"])
-    draw.text((70, 95), "Всего людей в боте • запуски /start • блокировки бота",
+    draw.text((70, 95), "Всего людей в боте • запуски /start • ошибки доступа (403)",
               font=get_font(16), fill=COLORS["muted"])
     period = "Нет данных"
     if not df.empty:
@@ -341,8 +225,8 @@ def make_dashboard(df: pd.DataFrame, panels: list[Image.Image]) -> Image.Image:
     kpi_w = (width - 2 * 35 - 2 * gap) // 3
     cards = [
         ("Всего людей в боте", total_users, COLORS["blue"], "Прошли регистрацию и создали анкету"),
-        ("Запуски /start", starts, COLORS["red"], "Сколько раз запустили бота"),
-        ("Блокировки бота", blocked, COLORS["orange"], "Обнаруженные блокировки"),
+        ("Запуски /start", starts, COLORS["red"], "Уникальные первые запуски /start"),
+        ("Ошибки доступа Telegram (403)", blocked, COLORS["orange"], "Ошибки доступа Telegram (403)"),
     ]
     for i, (title, value, color, subtitle) in enumerate(cards):
         draw_kpi(draw, 35 + i * (kpi_w + gap), kpi_y, kpi_w, kpi_h,
@@ -356,7 +240,7 @@ def make_dashboard(df: pd.DataFrame, panels: list[Image.Image]) -> Image.Image:
         canvas.paste(panel, (x, y))
 
     draw.text((40, 1275), "Цвета: синий — люди в боте (анкеты); красный — запуски /start; "
-              "оранжевый — обнаруженные блокировки.",
+              "оранжевый — ответы Telegram Forbidden (403).",
               font=get_font(13), fill=COLORS["muted"])
     draw.text((40, 1310), "Важно: для динамики нужны ежедневные записи в CSV. "
               "Без исходных событий графики не заполняются.",
@@ -379,15 +263,24 @@ def collect_from_db() -> None:
         "bot_starts": int(metrics.get("bot_starts", 0)),
         "blocked_users": int(metrics.get("bot_blocked", 0)),
     }
-    existing = (
-        pd.read_csv(CSV_PATH)
-        if CSV_PATH.exists() else pd.DataFrame(columns=REQUIRED_COLUMNS)
-    )
+    ensure_csv_template()
+    existing = pd.read_csv(CSV_PATH)
+    missing = [column for column in REQUIRED_COLUMNS if column not in existing.columns]
+    if missing:
+        raise ValueError(
+            "stats.csv is missing columns: " + ", ".join(missing)
+            + "\\nRequired columns: " + ",".join(REQUIRED_COLUMNS)
+        )
+    existing["date"] = existing["date"].astype(str)
     existing = existing[existing["date"] != row["date"]]
-    pd.concat(
-        [existing, pd.DataFrame([row])], ignore_index=True
-    ).to_csv(CSV_PATH, index=False)
-    print(f"Appended DB numbers for {row['date']} to {CSV_PATH}")
+    snapshot = pd.concat(
+        [existing[REQUIRED_COLUMNS], pd.DataFrame([row])], ignore_index=True
+    )
+    # Atomic replacement prevents a partial CSV if the process stops mid-write.
+    temp_path = CSV_PATH.with_suffix(".csv.tmp")
+    snapshot.to_csv(temp_path, index=False)
+    temp_path.replace(CSV_PATH)
+    print(f"Saved cumulative DB snapshot for {row['date']} to {CSV_PATH}")
 
 
 def main() -> int:
@@ -399,49 +292,46 @@ def main() -> int:
     if df.empty:
         panels = [
             placeholder_panel("Всего людей в боте (анкеты)"),
-            placeholder_panel("Запуски бота: команды /start"),
-            placeholder_panel("Обнаруженные блокировки", "Нет данных о попытках отправки и ошибках блокировки"),
+            placeholder_panel("Уникальные первые /start"),
+            placeholder_panel(
+                "Ошибки доступа Telegram (403)",
+                "Нет данных об ответах Forbidden (403)",
+            ),
         ]
         make_dashboard(df, panels).save(OUTPUT_PATH, format="PNG", optimize=True)
         print(f"No statistics yet. Created an empty dashboard: {OUTPUT_PATH}")
         print(f"Fill in {CSV_PATH} with real daily values, then run the script again.")
         return 0
 
-    matplot_path = WORK_DIR / "users_seaborn_matplotlib.png"
-    plotly_html = WORK_DIR / "starts_plotly.html"
-    plotly_png = WORK_DIR / "starts_plotly.png"
-    quickchart_path = WORK_DIR / "blocked_quickchart.png"
+    users_path = WORK_DIR / "users.png"
+    starts_path = WORK_DIR / "starts.png"
+    blocked_path = WORK_DIR / "forbidden.png"
 
-    # Panel 1: total users (blue).
-    make_matplotlib_seaborn_panel(df, matplot_path)
-
-    # Panel 2: /start launches (red).
-    make_plotly_panel(df, plotly_html)
-    try:
-        render_plotly_only(plotly_html, plotly_png)
-        plotly_panel = Image.open(plotly_png).convert("RGB")
-    except Exception as exc:
-        print(f"WARNING: browser rendering failed: {exc}", file=sys.stderr)
-        plotly_panel = placeholder_panel("Запуски бота: команды /start", "Не удалось отрисовать Plotly — проверь Chromium")
-
-    # Panel 3: detected bot blocks (orange).
-    try:
-        quickchart_bytes = make_quickchart_panel(df)
-        quickchart_path.write_bytes(quickchart_bytes)
-        quickchart_panel = Image.open(quickchart_path).convert("RGB")
-    except Exception as exc:
-        print(f"WARNING: QuickChart panel could not be generated: {exc}", file=sys.stderr)
-        quickchart_panel = placeholder_panel("Обнаруженные блокировки", "QuickChart недоступен — проверь интернет")
+    # All three panels are generated locally: no Chromium, CDN, or QuickChart.
+    make_line_panel(
+        df, users_path, column="total_users",
+        title="Люди в боте (создали анкету)",
+        color=COLORS["blue"], ylabel="Анкеты",
+    )
+    make_bar_panel(
+        df, starts_path, column="bot_starts",
+        title="Уникальные первые /start за день",
+        color=COLORS["red"], ylabel="Новые запуски",
+    )
+    make_bar_panel(
+        df, blocked_path, column="blocked_users",
+        title="Ответы Telegram Forbidden (403)",
+        color=COLORS["orange"], ylabel="Ошибки 403",
+    )
 
     panels = [
-        Image.open(matplot_path).convert("RGB"),
-        plotly_panel,
-        quickchart_panel,
+        Image.open(users_path).convert("RGB"),
+        Image.open(starts_path).convert("RGB"),
+        Image.open(blocked_path).convert("RGB"),
     ]
     make_dashboard(df, panels).save(OUTPUT_PATH, format="PNG", optimize=True)
     print(f"Dashboard saved: {OUTPUT_PATH}")
     return 0
-
 
 if __name__ == "__main__":
     try:
