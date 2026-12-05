@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from telegram.admin.widgets.data import serialize_widget_state
+from store import Store
 
 
 def _sample_stats(points=30):
@@ -60,3 +61,17 @@ def test_widget_html_meets_telegram_size_and_sandbox_rules():
     assert "<form" not in html
     assert "<input" not in html
     assert "w.request(" in html.lower()
+
+
+def test_dashboard_stats_queries_all_supported_periods():
+    expected_lengths = {"24h": 24, "7d": 7, "30d": 30, "all": 12}
+    for period, expected_length in expected_lengths.items():
+        stats = Store.dashboard_stats.get_widget_stats(period)
+        assert len(stats["labels"]) == expected_length
+        assert len(stats["profiles"]) == expected_length
+        assert len(stats["starts"]) == expected_length
+        assert len(stats["forbidden"]) == expected_length
+        assert stats["total_users"] >= 0
+        assert stats["approved_users"] >= 0
+        assert stats["starts_total"] >= 0
+        assert stats["forbidden_total"] >= 0
