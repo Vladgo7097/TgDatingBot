@@ -27,8 +27,15 @@ def serialize_widget_state(stats: dict[str, Any], period: str) -> str:
         "u": max(0, int(stats.get("total_users", 0))),
         "a": max(0, int(stats.get("approved_users", 0))),
         "q": max(0, int(stats.get("pending_users", 0))),
-        "s": sum(starts),
-        "e": sum(max(0, int(value)) for value in stats.get("forbidden", [])),
+        "s": (
+            max(0, int(stats.get("starts_total", 0)))
+            if period == "all" else sum(starts)
+        ),
+        "e": (
+            max(0, int(stats.get("forbidden_total", 0)))
+            if period == "all"
+            else sum(max(0, int(value)) for value in stats.get("forbidden", []))
+        ),
         "x": labels,
         "r": profiles,
         "z": starts,
