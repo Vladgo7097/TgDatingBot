@@ -34,7 +34,7 @@ WORK_DIR = BASE_DIR / "chart_parts"
 COLORS = {
     "blue": "#3B82F6",
     "red": "#EF4444",
-        "orange": "#F59E0B",
+    "orange": "#F59E0B",
     "background": "#0B1220",
     "panel": "#111C2E",
     "border": "#263750",
@@ -275,7 +275,7 @@ def collect_from_db() -> None:
     if missing:
         raise ValueError(
             "stats.csv is missing columns: " + ", ".join(missing)
-            + "\\nRequired columns: " + ",".join(REQUIRED_COLUMNS)
+            + "\nRequired columns: " + ",".join(REQUIRED_COLUMNS)
         )
     existing["date"] = existing["date"].astype(str)
     existing = existing[existing["date"] != row["date"]]
