@@ -56,4 +56,4 @@ def test_widget_html_meets_telegram_size_and_sandbox_rules():
     assert "<script src=" not in html
     assert "<form" not in html
     assert "<input" not in html
-    assert "telegramwidget.request" in html.lower()
+    assert "w.request(" in html.lower()
