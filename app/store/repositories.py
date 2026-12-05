@@ -112,6 +112,9 @@ class Repository(Generic[ModelT]):
 class BotStartsRepository(Repository[BotStartTable]):
     """Atomically register the first /start from a Telegram user."""
 
+    def __init__(self, engine: Engine):
+        super().__init__(engine, BotStartTable)
+
     def mark_first(self, user_id: int) -> bool:
         """Insert the unique user row and increment the metric in one transaction."""
         stmt = (
