@@ -298,6 +298,9 @@ class Store:
                 )
             )
             for index_name, table_name, columns in (
+                ("ix_users_created_at", "Users", "created_at"),
+                ("ix_botstarts_created_at", "BotStarts", "created_at"),
+                ("ix_botforbidden_created_at", "BotForbiddenEvents", "created_at"),
                 ("ix_views_user_created", "Views", "user_id, created_at"),
                 ("ix_swipes_target", "Swipes", "target_user_id"),
                 ("ix_users_moderation", "Users", "moderation_status"),
