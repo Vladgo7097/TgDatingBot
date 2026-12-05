@@ -27,6 +27,12 @@ MODERATION_LABELS = {
 }
 
 
+def _rich_safe(value) -> str:
+    value = str(value or '—')
+    for char in ('\\', '*', '_', '[', ']', '(', ')', '`', '>', '#', '+', '-', '=', '|', '{', '}', '.', '!'):
+        value = value.replace(char, '\\' + char)
+    return value
+
 async def _send_rich_or_fallback(target, markdown: str, html_text: str, reply_markup=None):
     try:
         return await target.bot(SendRichMessage(
@@ -294,7 +300,7 @@ async def participant_detail(callback: CallbackQuery):
         rich = (
             "## 👤 Участник без анкеты\n\n"
             f"**🆔 ID:** {user_id}\n"
-            f"**Username:** {escape(username)}\n"
+            f"**Username:** {_rich_safe(username)}\n"
             f"**📅 Регистрация:** {registered}\n\n"
             "_У пользователя пока нет заполненной анкеты._"
         )
@@ -315,10 +321,10 @@ async def participant_detail(callback: CallbackQuery):
     rich = (
         "## 👤 Карточка участника\n\n"
         f"**🆔 ID:** {user.user_id}\n"
-        f"**🔗 Username:** {escape(username)}\n"
-        f"**👤 Имя:** {escape(user.name or '—')}\n"
+        f"**🔗 Username:** {_rich_safe(username)}\n"
+        f"**👤 Имя:** {_rich_safe(user.name)}\n"
         f"**🎂 Возраст:** {user.age if user.age is not None else '—'}\n"
-        f"**📍 Город:** {escape(user.city or '—')}\n"
+        f"**📍 Город:** {_rich_safe(user.city)}\n"
         f"**📋 Статус:** {moderation}\n"
         f"**👁 Анкета:** {enabled}\n"
         f"**📅 Регистрация:** {registered}\n"
