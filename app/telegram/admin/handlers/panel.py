@@ -1,23 +1,20 @@
 import asyncio
+from pathlib import Path
 
 from aiogram import Router, F
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message, CallbackQuery, FSInputFile
 from aiogram.fsm.context import FSMContext
 
 import config
 
 from telegram.admin.keyboards.main_menu import get_admin_panel
+from telegram.admin.handlers.admins import build_stats_text
 from telegram.admin.states.admin import AdminManageStates, AdminBroadcastStates
 from telegram.utilits.tg_safe import safe_send
 from telegram.admin.handlers.moderation import send_next_profile, send_profiles_by_status
 from config import LIST_ADMIN_USER_ID
 from store import Store
-from telegram.admin.handlers.widget_stats import (
-    build_stats_widget_state,
-    load_stats_widget_html,
-)
 
 router = Router()
 
@@ -44,46 +41,19 @@ async def admin_panel(message: Message):
 @router.callback_query(F.data == "admin:panel:stats")
 async def cb_panel_stats(callback: CallbackQuery):
     await callback.answer()
-    if callback.message.chat.type != "private":
-        await callback.message.answer(
-            "📊 Интерактивная статистика доступна в личном чате с ботом. "
-            "Откройте бота напрямую и отправьте /admin."
+    await callback.message.answer(
+        build_stats_text(),
+        reply_markup=get_admin_panel(_is_super_admin(callback.from_user.id)),
+    )
+    chart = Path(config.BASE_PATH) / "scripts" / "telegram_stats.png"
+    if chart.is_file():
+        await callback.message.answer_photo(
+            FSInputFile(chart), caption="📊 Графики целей бота"
         )
-        return
-
-    try:
-        html = load_stats_widget_html()
-        initial_state = await asyncio.to_thread(build_stats_widget_state, "7d")
-        await callback.bot.send_widget(
-            chat_id=callback.message.chat.id,
-            html=html,
-            chat_data=initial_state,
-            allow_queries=True,
-            height=560,
-            caption="📊 Статистика TgDatingBot · выберите период или нажмите «Обновить».",
-        )
-    except TelegramBadRequest as exc:
-        config.logger.warning(f"[admin] sendWidget недоступен: {exc}")
-        if "INPUT_MEDIA_WIDGET_NOT_ALLOWED" in str(exc):
-            # Telegram пока не разрешил этому боту отправлять виджеты —
-            # показываем тот же отчёт текстом без ошибки для пользователя.
-            from telegram.admin.handlers.admins import build_stats_text
-
-            await callback.message.answer(
-                "⚠️ Интерактивный виджет недоступен для этого бота. "
-                "Показываю текстовый отчёт:\n\n" + build_stats_text(),
-                reply_markup=get_admin_panel(_is_super_admin(callback.from_user.id)),
-            )
-            return
+    else:
         await callback.message.answer(
-            "Не удалось открыть интерактивную статистику. "
-            "Попробуйте ещё раз или используйте /stats для текстового отчёта."
-        )
-    except Exception as exc:
-        config.logger.exception(f"[admin] Не удалось отправить виджет статистики: {exc}")
-        await callback.message.answer(
-            "Не удалось открыть интерактивную статистику. "
-            "Попробуйте ещё раз или используйте /stats для текстового отчёта."
+            "График ещё не сгенерирован: "
+            "python app/scripts/generate_bot_stats.py --from-db"
         )
 
 
