@@ -16,3 +16,7 @@ class AdminComplaintStates(StatesGroup):
 
 class AdminBroadcastStates(StatesGroup):
     waiting_message = State()
+
+
+class AdminParticipantsStates(StatesGroup):
+    waiting_search = State()

@@ -5,7 +5,7 @@ import uuid
 from typing import Type, TypeVar, Generic, Optional, List, Dict, Any
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from sqlalchemy import and_, func, or_, text
+from sqlalchemy import and_, cast, func, or_, text, String
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 from sqlalchemy.engine import Engine
@@ -117,11 +117,11 @@ class BotStartsRepository(Repository[BotStartTable]):
     def __init__(self, engine: Engine):
         super().__init__(engine, BotStartTable)
 
-    def mark_first(self, user_id: int) -> bool:
+    def mark_first(self, user_id: int, username: str | None = None) -> bool:
         """Insert the unique user row and increment the metric in one transaction."""
         stmt = (
             pg_insert(BotStartTable)
-            .values(user_id=user_id)
+            .values(user_id=user_id, username=username)
             .on_conflict_do_nothing(index_elements=["user_id"])
             .returning(BotStartTable.id)
         )
@@ -139,6 +139,48 @@ class BotStartsRepository(Repository[BotStartTable]):
                 )
             )
             return True
+
+    def update_username(self, user_id: int, username: str | None) -> None:
+        with Session(self.engine) as session:
+            session.query(BotStartTable).filter(BotStartTable.user_id == user_id).update(
+                {BotStartTable.username: username}, synchronize_session=False
+            )
+            session.commit()
+
+    def list_participants(self, *, status: str = "all", search: str | None = None,
+                          limit: int = 10, offset: int = 0):
+        with Session(self.engine) as session:
+            query = session.query(BotStartTable, UsersTable).outerjoin(
+                UsersTable, UsersTable.user_id == BotStartTable.user_id
+            )
+            if status == "profile":
+                query = query.filter(UsersTable.user_id.is_not(None))
+            elif status == "no_profile":
+                query = query.filter(UsersTable.user_id.is_(None))
+            if search:
+                pattern = f"%{search.strip()}%"
+                query = query.filter(or_(
+                    cast(BotStartTable.user_id, String).ilike(pattern),
+                    BotStartTable.username.ilike(pattern),
+                ))
+            return query.order_by(BotStartTable.created_at.desc()).offset(offset).limit(limit).all()
+
+    def count_participants(self, *, status: str = "all", search: str | None = None) -> int:
+        with Session(self.engine) as session:
+            query = session.query(func.count(BotStartTable.id)).outerjoin(
+                UsersTable, UsersTable.user_id == BotStartTable.user_id
+            )
+            if status == "profile":
+                query = query.filter(UsersTable.user_id.is_not(None))
+            elif status == "no_profile":
+                query = query.filter(UsersTable.user_id.is_(None))
+            if search:
+                pattern = f"%{search.strip()}%"
+                query = query.filter(or_(
+                    cast(BotStartTable.user_id, String).ilike(pattern),
+                    BotStartTable.username.ilike(pattern),
+                ))
+            return int(query.scalar() or 0)
 
 
 class BotForbiddenEventsRepository(Repository[BotForbiddenEventTable]):

@@ -29,6 +29,7 @@ class BotStartTable(BaseTable):
         Index("ix_botstarts_created_at", "created_at"),
     )
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    username: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class BotForbiddenEventTable(BaseTable):
