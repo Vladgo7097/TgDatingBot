@@ -1,0 +1,51 @@
+name: Photo quality audit and notices
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "audit = только отчёт, send = отправить уведомления"
+        required: true
+        default: audit
+        type: choice
+        options:
+          - audit
+          - send
+      threshold:
+        description: "Максимальная сторона фото в px, ниже которой считаем низким разрешением"
+        required: false
+        default: "200"
+      limit:
+        description: "Сколько пользователей обработать в send (0 = все)"
+        required: false
+        default: "0"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate inputs
+        env:
+          THRESHOLD: ${{ inputs.threshold }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          [[ "$THRESHOLD" =~ ^[0-9]+$ ]] || { echo "::error::threshold must be a number"; exit 1; }
+          [[ "$LIMIT" =~ ^[0-9]+$ ]] || { echo "::error::limit must be a number"; exit 1; }
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H 77.90.2.105 >> ~/.ssh/known_hosts
+
+      - name: Run on production
+        run: |
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o ConnectTimeout=30 root@77.90.2.105 '
+            cd /opt/TgDatingBot
+            docker exec app python scripts/photo_quality_notify.py \
+              --mode "${{ inputs.mode }}" \
+              --threshold "${{ inputs.threshold }}" \
+              --limit "${{ inputs.limit }}"
+          ' 2>&1
