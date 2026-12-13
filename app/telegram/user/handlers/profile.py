@@ -1327,12 +1327,17 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
             reply_markup=anon_terms_keyboard(),
         )
     elif current_state == ProfileStates.waiting_photo.state:
-        media = update.photo or update.video
-        if not media:
+        if not update.photo and not update.video:
             await update.answer("Пожалуйста, отправьте фото или видео. После отправки нажмите кнопку «Готово».")
             return
         data = await state.get_data()
         media_ids = list(data.get("medias", []))
-        media_ids.append(media[0].file_id if isinstance(media, list) else media.file_id)
+        if update.photo:
+            # message.photo отсортирован от меньшего размера к большему:
+            # [-1] — максимальное доступное качество, [0] — превью ~90px.
+            file_id = update.photo[-1].file_id
+        else:
+            file_id = update.video.file_id
+        media_ids.append(file_id)
         await state.update_data(medias=media_ids)
         await update.answer("Файл добавлен. Можно отправить еще или нажать «Готово».", reply_markup=media_done_keyboard())
