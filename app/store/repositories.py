@@ -543,22 +543,37 @@ class CityRepository(Repository[CityTable]):
         self._trim()
         return city
 
-    def upsert(self, norm: str, name: str, lat: float, lon: float) -> int:
+    def missing_centers(self):
+        with Session(self.engine) as s:
+            return s.execute(text('''
+                SELECT DISTINCT ON (lower(c.name)) c.name, c.lat, c.lon
+                FROM "Cities" c
+                WHERE c.country IS NULL
+                  AND EXISTS (SELECT 1 FROM "Users" u WHERE u.city_id IS NULL AND lower(u.city) = lower(c.name))
+                  AND NOT EXISTS (SELECT 1 FROM "Cities" v WHERE v.country IS NOT NULL AND lower(v.name) = lower(c.name))
+                  AND NOT EXISTS (SELECT 1 FROM "Users" u WHERE u.city_id IS NOT NULL AND lower(u.city) = lower(c.name))
+                ORDER BY lower(c.name), c.id
+            ''')).all()
+
+    def verified_centers(self, name: str | None = None) -> list[CityTable]:
+        # Older rows can contain the location sent by the first visitor.
+        with Session(self.engine) as s:
+            query = select(CityTable).where(CityTable.country.is_not(None))
+            if name:
+                query = query.where(func.lower(CityTable.name) == name.lower())
+            return list(s.scalars(query))
+
+    def upsert(self, norm: str, name: str, lat: float, lon: float,
+               country: str | None = None, region: str | None = None) -> int:
+        fields = dict(name=name, lat=lat, lon=lon, country=country, region=region)
+        stmt = pg_insert(CityTable).values(norm=norm, **fields).on_conflict_do_update(
+            index_elements=[CityTable.norm], set_=fields,
+        ).returning(CityTable.id)
+        with Session(self.engine) as s, s.begin():
+            city_id = s.scalar(stmt)
         self._by_norm.clear()
         self._by_name.clear()
-        with Session(self.engine) as s:
-            existing = s.query(CityTable).filter(CityTable.norm == norm).first()
-            if existing:
-                existing.name = name
-                existing.lat = lat
-                existing.lon = lon
-                s.commit()
-                return existing.id
-            obj = CityTable(name=name, norm=norm, lat=lat, lon=lon)
-            s.add(obj)
-            s.commit()
-            s.refresh(obj)
-            return obj.id
+        return city_id
 
 
 class RateLimitsRepository(Repository[RateLimitTable]):

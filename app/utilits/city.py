@@ -1,6 +1,8 @@
+"""Resolve settlements without persisting a Telegram location or a POI."""
 import asyncio
 import re
 import time
+from dataclasses import asdict, dataclass
 from math import radians, sin, cos, asin, sqrt
 
 import aiohttp
@@ -11,238 +13,183 @@ from store import Store
 _LOCK = asyncio.Lock()
 _LAST_REQUEST_AT = 0.0
 _MIN_INTERVAL_SEC = 1.0
-_NEAREST_CACHE: dict[tuple[str, int], tuple[float, list[str]]] = {}
-_NEAREST_TTL_SEC = 600
-
-# GeoNames feature codes for real populated places only: cities, towns,
-# villages, urban-type settlements and other inhabited localities.
-# Everything else (regions, districts, POIs, abandoned/historical places,
-# parts of cities such as neighbourhoods) must be rejected.
 _SETTLEMENT_FEATURE_CODES = {
-    "PPLC",   # capital
-    "PPLA",   # seat of first-order administrative division
-    "PPLA2",  # seat of second-order administrative division
-    "PPLA3",  # seat of third-order administrative division
-    "PPLA4",  # seat of fourth-order administrative division
-    "PPLG",   # seat of government
-    "PPL",    # populated place
-    "PPLL",   # populated locality
-    "PPLF",   # farm village
+    'PPLC', 'PPLA', 'PPLA2', 'PPLA3', 'PPLA4', 'PPLG', 'PPL', 'PPLL', 'PPLF',
 }
 
 
-def _norm_city(value: str) -> str:
-    value = value.lower().strip().replace("ё", "е")
-    value = re.sub(r"[^a-z0-9а-я]+", " ", value, flags=re.IGNORECASE)
-    value = re.sub(r"\s+", " ", value).strip()
-    return value
+@dataclass(frozen=True)
+class Settlement:
+    norm: str
+    name: str
+    country: str
+    region: str | None
+    lat: float
+    lon: float
+
+    @property
+    def label(self) -> str:
+        return ', '.join(dict.fromkeys(x for x in (self.name, self.region, self.country) if x))
 
 
 def normalize_city_key(value: str) -> str:
-    if not value:
-        return ""
-    return _norm_city(value)
-
-
-async def resolve_city(city: str) -> str | None:
-    """Return a real, geocoded settlement name or None for arbitrary words."""
-    if not city:
-        return None
-    norm = _norm_city(city)
-    if not norm:
-        return None
-
-    # Only previously geocoded places get cached, so a cache hit is safe.
-    cached = Store.city.get_by_norm(norm) or Store.city.get_by_name(city.strip())
-    if cached:
-        return cached.name
-
-    result = await _fetch_nominatim(city)
-    if not result:
-        return None
-
-    name, lat, lon = result
-    Store.city.upsert(norm=norm, name=name, lat=lat, lon=lon)
-    _NEAREST_CACHE.clear()
-    return name
-
-
-def get_nearest_cities(city: str, limit: int = 5) -> list[str]:
-    if not city:
-        return []
-    norm = _norm_city(city)
-    cache_key = (norm, limit)
-    cached = _NEAREST_CACHE.get(cache_key)
-    if cached and time.monotonic() - cached[0] < _NEAREST_TTL_SEC:
-        return cached[1]
-
-    base = Store.city.get_by_norm(norm) or Store.city.get_by_name(city.strip())
-    if not base:
-        return []
-
-    base_lat = float(base.lat)
-    base_lon = float(base.lon)
-
-    all_cities = Store.city.list(limit=10000)
-    results: list[tuple[float, str]] = []
-    for item in all_cities:
-        if item.id == base.id or item.lat is None or item.lon is None:
-            continue
-        try:
-            dist = _haversine_km(base_lat, base_lon, float(item.lat), float(item.lon))
-        except (TypeError, ValueError):
-            continue
-        results.append((dist, item.name))
-    results.sort(key=lambda item: item[0])
-    nearest = [name for _, name in results[:limit]]
-    _NEAREST_CACHE[cache_key] = (time.monotonic(), nearest)
-    return nearest
-
-
-def _parse_geocoding(data, fallback: str) -> tuple[str, float, float] | None:
-    """Разбор ответа Open-Meteo Geocoding API."""
-    if not isinstance(data, dict):
-        return None
-    results = data.get("results") or []
-    if not results or not isinstance(results[0], dict):
-        return None
-    item = results[0]
-
-    # Open-Meteo uses GeoNames feature codes. Accept only inhabited places:
-    # cities, towns, villages and urban-type settlements. Regions, districts,
-    # neighbourhoods, POIs and abandoned/historical places are not locations.
-    feature_code = str(item.get("feature_code") or "").upper()
-    if feature_code not in _SETTLEMENT_FEATURE_CODES:
-        return None
-
-    name = str(item.get("name") or "").strip()
-    if not name:
-        return None
-
-    try:
-        lat = float(item["latitude"])
-        lon = float(item["longitude"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    return name, lat, lon
-
-
-async def _geocode_once(query: str):
-    global _LAST_REQUEST_AT
-    params = {
-        "name": query,
-        "count": 1,
-        "language": "ru",
-        "format": "json",
-    }
-    async with _LOCK:
-        now = time.monotonic()
-        wait_for = _MIN_INTERVAL_SEC - (now - _LAST_REQUEST_AT)
-        if wait_for > 0:
-            await asyncio.sleep(wait_for)
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=8)
-        ) as session:
-            async with session.get(
-                "https://geocoding-api.open-meteo.com/v1/search", params=params
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-        _LAST_REQUEST_AT = time.monotonic()
-    return data
-
-
-async def _fetch_nominatim(query: str) -> tuple[str, float, float] | None:
-    """Геокодинг названия города.
-
-    Nominatim для этого IP отдаёт 403, поэтому города вручную никогда не получали
-    координаты и не попадали в поиск соседних городов. Open-Meteo отдаёт корректные
-    координаты по русским названиям без ключа.
-    """
-    queries = [query]
-    cleaned = re.sub(r"['’`]", "", query).strip()
-    if cleaned and cleaned != query:
-        queries.append(cleaned)
-    for name in queries:
-        result = _parse_geocoding(await _geocode_once(name), name)
-        if result:
-            return result
-    return None
-
-
-def _parse_reverse(data) -> str | None:
-    """Extract a settlement name from Photon reverse-geocoding response."""
-    if not isinstance(data, dict):
-        return None
-    features = data.get("features") or []
-    if not features or not isinstance(features[0], dict):
-        return None
-    props = features[0].get("properties") or {}
-    # Only settlement fields. Never fall back to district/state/name — that
-    # would turn an arbitrary POI or administrative area into a "city".
-    name = (
-        props.get("city")
-        or props.get("town")
-        or props.get("village")
-        or props.get("hamlet")
-        or props.get("locality")
-    )
-    return name or None
-
-
-async def resolve_city_from_coords(lat: float, lon: float) -> str | None:
-    """Reverse-geocoding координат через Nominatim, результат кэшируем в БД."""
-    global _LAST_REQUEST_AT
-    params = {"lat": lat, "lon": lon, "limit": 1}
-    headers = {"User-Agent": NOMINATIM_USER_AGENT}
-
-    async with _LOCK:
-        now = time.monotonic()
-        wait_for = _MIN_INTERVAL_SEC - (now - _LAST_REQUEST_AT)
-        if wait_for > 0:
-            await asyncio.sleep(wait_for)
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=8)
-        ) as session:
-            async with session.get(
-                "https://photon.komoot.io/reverse",
-                params=params,
-                headers=headers,
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-        _LAST_REQUEST_AT = time.monotonic()
-
-    name = _parse_reverse(data)
-    if not name:
-        return None
-
-    norm = _norm_city(name)
-    if norm:
-        Store.city.upsert(norm=norm, name=name, lat=lat, lon=lon)
-        _NEAREST_CACHE.clear()
-    return name
-
-
-async def city_from_location(lat: float, lon: float) -> str | None:
-    """Город по координатам: сначала своя БД, потом reverse-geocoding."""
-    best: tuple[float, str] | None = None
-    for city in Store.city.list(limit=10000):
-        if city.lat is None or city.lon is None:
-            continue
-        distance = _haversine_km(lat, lon, float(city.lat), float(city.lon))
-        if best is None or distance < best[0]:
-            best = (distance, city.name)
-    if best and best[0] <= 50:
-        return best[1]
-    return await resolve_city_from_coords(lat, lon)
+    return re.sub(r'[\W_]+', ' ', (value or '').casefold().replace('ё', 'е')).strip()
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    r = 6371.0
-    dlat = radians(lat2 - lat1)
-    dlon = radians(lon2 - lon1)
+    dlat, dlon = radians(lat2 - lat1), radians(lon2 - lon1)
     a = sin(dlat / 2) ** 2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2) ** 2
-    return 2 * r * asin(sqrt(a))
+    return 12742 * asin(sqrt(min(1, a)))
+
+
+async def _request(url: str, **params) -> dict:
+    global _LAST_REQUEST_AT
+    try:
+        async with asyncio.timeout(7):
+            async with _LOCK:
+                delay = _MIN_INTERVAL_SEC - (time.monotonic() - _LAST_REQUEST_AT)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                _LAST_REQUEST_AT = time.monotonic()
+            async with aiohttp.ClientSession(headers={'User-Agent': NOMINATIM_USER_AGENT}) as session:
+                async with session.get(url, params=params) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        if isinstance(data, dict):
+                            return data
+    except (aiohttp.ClientError, TimeoutError, ValueError, OSError):
+        # Client errors can contain the full request URL, including the location.
+        pass
+    return {}
+
+
+def _text(value) -> str:
+    return ' '.join(value.split()) if isinstance(value, str) else ''
+
+
+def _settlement(key, name, country, region, lat, lon) -> Settlement | None:
+    name, country = _text(name), _text(country)
+    if not name or not country:
+        return None
+    try:
+        lat, lon = float(lat), float(lon)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if -90 <= lat <= 90 and -180 <= lon <= 180:
+        return Settlement(key, name, country, _text(region) or None, lat, lon)
+    return None
+
+
+def _parse_geocoding(data: dict, code: str = '') -> list[Settlement]:
+    results = data.get('results')
+    places = []
+    for item in results if isinstance(results, list) else []:
+        if not isinstance(item, dict) or _text(item.get('feature_code')) not in _SETTLEMENT_FEATURE_CODES:
+            continue
+        if code and item.get('country_code') != code:
+            continue
+        if not isinstance(item.get('id'), int):
+            continue
+        place = _settlement(f"geonames:{item['id']}", item.get('name'), item.get('country'),
+                            item.get('admin1'), item.get('latitude'), item.get('longitude'))
+        if place:
+            places.append(place)
+    return places
+
+
+async def _geocode(query: str, code: str = '', *, language: str = 'ru') -> list[Settlement]:
+    params = dict(name=query, count=20, language=language, format='json')
+    if code:
+        params['countryCode'] = code
+    data = await _request('https://geocoding-api.open-meteo.com/v1/search', **params)
+    return _parse_geocoding(data, code)
+
+
+def _photon_places(data: dict):
+    # Only settlement geometries qualify. A house can also have a 'city' property.
+    features = data.get('features')
+    for feature in features if isinstance(features, list) else []:
+        if not isinstance(feature, dict):
+            continue
+        props, geometry = feature.get('properties'), feature.get('geometry')
+        if not isinstance(props, dict) or not isinstance(geometry, dict):
+            continue
+        if props.get('type') != 'city' or props.get('osm_value') not in ('city', 'town', 'village', 'hamlet'):
+            continue
+        point = geometry.get('coordinates')
+        if geometry.get('type') != 'Point' or not isinstance(point, list) or len(point) != 2:
+            continue
+        if props.get('osm_type') not in ('R', 'N', 'W') or not isinstance(props.get('osm_id'), int):
+            continue
+        place = _settlement(f"osm:{props['osm_type']}{props['osm_id']}", props.get('name'),
+                            props.get('country'), props.get('state'), point[1], point[0])
+        if place:
+            yield place, _text(props.get('countrycode')).upper()
+
+
+def _cached(name: str | None = None) -> list[Settlement]:
+    return [Settlement(c.norm, c.name, c.country, c.region, c.lat, c.lon)
+            for c in Store.city.verified_centers(name)]
+
+
+async def city_from_location(lat: float, lon: float) -> Settlement | None:
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    data = await _request('https://photon.komoot.io/reverse', lat=round(lat, 3), lon=round(lon, 3),
+                          layer='city', lang='en', limit=10, radius=20)
+    for place, code in _photon_places(data):
+        if _haversine_km(lat, lon, place.lat, place.lon) > 20:
+            continue
+        # Match the Russian display name and ID used for typed cities only if
+        # both services agree on the country and the settlement center.
+        if code:
+            options = await _geocode(place.name, code)
+            def distance(other):
+                return _haversine_km(place.lat, place.lon, other.lat, other.lon)
+
+            nearest = min(options, key=distance, default=None)
+            if nearest and distance(nearest) <= 3:
+                return nearest
+        return place
+
+    def distance_to_user(place):
+        return _haversine_km(lat, lon, place.lat, place.lon)
+
+    nearest = min(_cached(), key=distance_to_user, default=None)
+    return nearest if nearest and distance_to_user(nearest) <= 3 else None
+
+
+async def resolve_city(query: str) -> list[Settlement]:
+    """Allow a region or country after a comma to narrow down namesakes."""
+    name, *hints = [part.strip() for part in query.split(',')]
+    if not normalize_city_key(name) or len(query) > 160:
+        return []
+    # Open-Meteo changes the search index as well as the display language.
+    # Both spellings share a GeoNames ID, even when the labels differ.
+    places = await _geocode(name)
+    if re.search('[а-яіїєґ]', name, re.I):
+        places.extend(await _geocode(name, language='uk'))
+    cleaned = re.sub(r"['’`]", '', name).strip()
+    if not places and cleaned and cleaned != name:
+        places = await _geocode(cleaned)
+    if not places:
+        data = await _request('https://photon.komoot.io/api', q=name, layer='city', limit=10)
+        places = [p for p, _ in _photon_places(data) if normalize_city_key(p.name) == normalize_city_key(name)]
+    if not places:
+        places = _cached(name)
+    matches = [p for p in places if all(normalize_city_key(h) in normalize_city_key(p.label) for h in hints)]
+    exact = [p for p in matches if normalize_city_key(p.name) == normalize_city_key(name)]
+    unique = {}
+    for place in exact or matches:
+        unique.setdefault(place.norm, place)
+    return list(unique.values())[:6]
+
+
+async def refresh_legacy_centers() -> None:
+    """Look up missing centers by public name only. Never edit existing profiles."""
+    for name, lat, lon in await asyncio.to_thread(Store.city.missing_centers):
+        candidates = [p for p in await resolve_city(name)
+                      if normalize_city_key(p.name) == normalize_city_key(name)
+                      and _haversine_km(lat, lon, p.lat, p.lon) <= 25]
+        if len(candidates) == 1:
+            await asyncio.to_thread(Store.city.upsert, **asdict(candidates[0]))

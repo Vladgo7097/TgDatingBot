@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import uuid
+from dataclasses import asdict
 from datetime import datetime
 from aiogram import Router, F
 from aiogram.filters import Command
@@ -31,6 +32,7 @@ from telegram.user.keyboards.profile import (
     sex_keyboard,
     find_sex_keyboard,
     city_keyboard,
+    city_confirmation,
     anon_terms_keyboard,
     media_done_keyboard,
     publish_type_keyboard,
@@ -48,7 +50,7 @@ from telegram.user.states.profile import ProfileStates
 
 import config
 from config import DOWNLOADS_PATH, ANONYMOUS_PROFILE_PRICE, logger
-from utilits.city import resolve_city, city_from_location
+from utilits.city import Settlement, resolve_city, city_from_location
 from utilits.dt import utc_now
 from store import Store
 from store.analytics import observe
@@ -131,14 +133,80 @@ async def _download_media(bot, user_id: int, file_id: str) -> str:
     return file_path
 
 
-async def _resolve_city_from_update(update: Message) -> str | None:
-    if update.location:
-        return await city_from_location(
-            update.location.latitude,
-            update.location.longitude,
-        )
+CITY_PROMPT = (
+    "В каком городе хочешь встретить любовь?\n\n"
+    "Нажми «Поделиться геопозицией» или напиши название города. "
+    "Можно добавить область или страну через запятую.\n\n"
+    "Для определения города отправим округлённую геопозицию в Photon. "
+    "В анкете сохранится только выбранный город."
+)
 
-    return await resolve_city(plain_text(update.text))
+
+async def _suggest_city(update: Message, state: FSMContext) -> None:
+    token = uuid.uuid4().hex[:16]
+    await state.update_data(city_token=token, city_options=[])
+    if update.location:
+        place = await city_from_location(update.location.latitude, update.location.longitude)
+        options = [place] if place else []
+    else:
+        options = await resolve_city(plain_text(update.text))
+
+    # A second lookup or cancellation can arrive while the geocoder is busy.
+    if (await state.get_state() != ProfileStates.waiting_city.state
+            or (await state.get_data()).get('city_token') != token):
+        return
+    if not options:
+        await update.answer(
+            "Не удалось определить город. Напиши название и область через запятую "
+            "или попробуй ещё раз позже.", reply_markup=city_keyboard(),
+        )
+        return
+    await state.update_data(city_options=[asdict(place) for place in options])
+    labels = [place.label for place in options]
+    if len(options) == 1:
+        prompt = f"📍 {labels[0]}\n\nЭто твой город?"
+    else:
+        prompt = "Выбери свой населённый пункт. Если его нет в списке, уточни область или страну."
+    await update.answer(prompt, reply_markup=city_confirmation(token, labels))
+
+
+@router.callback_query(F.data.startswith('user:city:'))
+async def cb_confirm_city(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    parts = callback.data.split(':')
+    options = data.get('city_options') or []
+    if (await state.get_state() != ProfileStates.waiting_city.state or not options
+            or len(parts) != 4 or parts[2] != data.get('city_token')
+            or (parts[3] != 'retry' and parts[3] not in map(str, range(len(options))))):
+        await callback.answer('Этот выбор уже неактуален.')
+        return
+    await state.update_data(city_token=None, city_options=[])
+    await callback.answer()
+    message = callback.message
+    if parts[3] == 'retry':
+        await message.answer(CITY_PROMPT, reply_markup=city_keyboard())
+        return
+
+    chosen = Settlement(**options[int(parts[3])])
+    city_id = Store.city.upsert(**asdict(chosen))
+    user_id = callback.from_user.id
+    if data.get('edit_mode'):
+        updated = _update_profile(user_id, city=chosen.name, city_id=city_id)
+        if not updated:
+            await state.clear()
+            await message.answer('Анкета не найдена.', reply_markup=ReplyKeyboardRemove())
+            return
+        await message.answer(f'Город сохранён. 📍 {chosen.label}', reply_markup=ReplyKeyboardRemove())
+        await _finalize_profile_edit(message, state, user_id, updated)
+        return
+
+    await state.update_data(city=chosen.name, city_id=city_id)
+    await state.set_state(ProfileStates.waiting_about)
+    await message.answer(f'Город выбран. 📍 {chosen.label}', reply_markup=ReplyKeyboardRemove())
+    await message.bot.send_photo(
+        chat_id=user_id, photo=FSInputFile('./assets/about.PNG'),
+        caption='<b>Расскажи о себе:</b>\nКакая у тебя сфера деятельности?', parse_mode='HTML',
+    )
 
 
 PROFILE_TEXT_LABELS = {
@@ -191,7 +259,7 @@ def _update_profile(user_id: int, *, update_media: bool = True, **fields):
         return None
     new_version = _next_profile_version(user)
     significant = not update_media or any(
-        key in fields and fields[key] != getattr(user, key) for key in ('age', 'sex', 'city', 'text')
+        key in fields and fields[key] != getattr(user, key) for key in ('age', 'sex', 'city', 'city_id', 'text')
     )
     # Правка анкеты не должна снимать бан: заблокированный иначе становился
     # одобренным и снова проходил проверки в поиске/свайпах.
@@ -236,6 +304,10 @@ async def _start_edit_flow(
     if extra_data:
         data.update(extra_data)
     await state.update_data(**data)
+    if field == 'city':
+        # Telegram only accepts a location request on a new reply keyboard.
+        await callback.message.answer(prompt, reply_markup=reply_markup)
+        return
     await edit_or_send(
         message=callback.message,
         user_id=callback.from_user.id,
@@ -249,6 +321,7 @@ async def _finalize_profile(update: Message, state: FSMContext, user_id: int):
     name = data.get("name")
     age = _parse_age(str(data.get("age", "")).strip())
     city = data.get("city")
+    city_id = data.get('city_id')
     about = data.get("about")
     activity = data.get("activity")
     partner = data.get("partner")
@@ -286,6 +359,7 @@ async def _finalize_profile(update: Message, state: FSMContext, user_id: int):
             existing.age != age
             or existing.sex != sex
             or existing.city != city
+            or existing.city_id != city_id
             or existing.text != text
             or bool(data.get("medias"))
         )
@@ -298,6 +372,7 @@ async def _finalize_profile(update: Message, state: FSMContext, user_id: int):
             name=name,
             age=age,
             city=city,
+            city_id=city_id,
             sex=sex,
             find_sex=data.get("find_sex") or ("female" if sex else "male"),
             text=text,
@@ -315,6 +390,7 @@ async def _finalize_profile(update: Message, state: FSMContext, user_id: int):
             name=name,
             age=age,
             city=city,
+            city_id=city_id,
             sex=sex,
             find_sex=data.get("find_sex") or ("female" if sex else "male"),
             text=text,
@@ -527,9 +603,7 @@ async def cb_profile_edit_menu(callback: CallbackQuery, state: FSMContext):
             state,
             field="city",
             next_state=ProfileStates.waiting_city,
-            prompt="В каком городе хочешь встретить любовь?\n\n"
-                   "В телефоне можно нажать «Поделиться геопозицией». "
-                   "На компьютере просто напиши название города.",
+            prompt=CITY_PROMPT,
             reply_markup=city_keyboard(),
         )
         return
@@ -1151,6 +1225,9 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
             ),
         )
         return
+    if current_state == ProfileStates.waiting_city.state:
+        await _suggest_city(update, state)
+        return
     if data.get("edit_mode") and current_state != ProfileStates.waiting_photo.state:
         edit_field = data.get("edit_field")
         user_id = update.from_user.id
@@ -1182,18 +1259,6 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                 await update.answer("Вам должно быть 18+ для использования бота")
                 return
             updated = _update_profile(user_id, age=age)
-            await _finalize_profile_edit(update, state, user_id, updated)
-            return
-        if current_state == ProfileStates.waiting_city.state and edit_field == "city":
-            city = await _resolve_city_from_update(update)
-            if not city:
-                await update.answer(
-                    "Не смог определить город по геопозиции. Напиши город текстом.",
-                    reply_markup=city_keyboard(),
-                )
-                return
-            await update.answer("Город сохранён.", reply_markup=ReplyKeyboardRemove())
-            updated = _update_profile(user_id, city=city)
             await _finalize_profile_edit(update, state, user_id, updated)
             return
         if current_state == ProfileStates.waiting_about.state and edit_field == "about":
@@ -1243,36 +1308,14 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
         if age < 18:
             await update.answer("Вам должно быть 18+ для использования бота")
             return
-        await state.update_data(age=age)
+        await state.update_data(age=age, city_token=None, city_options=[])
         await state.set_state(ProfileStates.waiting_city)
         photo = FSInputFile("./assets/city.PNG")
         await update.bot.send_photo(
             chat_id=update.from_user.id,
             photo=photo,
-            caption="В каком городе хочешь встретить любовь?\n\n"
-                    "В телефоне можно нажать «Поделиться геопозицией». "
-                    "На компьютере просто напиши название города.",
+            caption=CITY_PROMPT,
             reply_markup=city_keyboard(),
-        )
-        return
-    elif current_state == ProfileStates.waiting_city.state:
-        city = await _resolve_city_from_update(update)
-        if not city:
-            await update.answer(
-                "Не смог определить город по геопозиции. Напиши город текстом.",
-                reply_markup=city_keyboard(),
-            )
-            return
-        await update.answer("Город сохранён.", reply_markup=ReplyKeyboardRemove())
-        await state.update_data(city=city)
-        await state.set_state(ProfileStates.waiting_about)
-        await update.answer("<b>Осталось еще немного</b>❤️", parse_mode='HTML')
-        photo = FSInputFile("./assets/about.PNG")
-        await update.bot.send_photo(
-            chat_id=update.from_user.id,
-            photo=photo,
-            caption="<b>Расскажи о себе:</b>\nКакая у тебя сфера деятельности?",
-            parse_mode='HTML'
         )
         return
     elif current_state == ProfileStates.waiting_about.state:

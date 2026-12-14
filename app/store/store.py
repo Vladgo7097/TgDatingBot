@@ -66,6 +66,9 @@ class Store:
     def init_db(self) -> None:
         BaseTable.metadata.create_all(self.engine)
         with self.engine.begin() as conn:
+            conn.execute(text('ALTER TABLE "Cities" ADD COLUMN IF NOT EXISTS country TEXT'))
+            conn.execute(text('ALTER TABLE "Cities" ADD COLUMN IF NOT EXISTS region TEXT'))
+            conn.execute(text('ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS city_id INTEGER REFERENCES "Cities"(id)'))
             conn.execute(text('ALTER TABLE "ReportSubscriptions" ADD COLUMN IF NOT EXISTS retry_at TIMESTAMP'))
             record(conn, "collection_started", key="v1")
             conn.execute(text('ALTER TABLE "BotStarts" ADD COLUMN IF NOT EXISTS username TEXT'))

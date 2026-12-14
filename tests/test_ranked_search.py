@@ -68,7 +68,7 @@ def test_search_reaches_last_of_1001_profiles(db):
 
 def test_exhaust_tiers_before_widening(db):
     for name, km in [('Киев', 0), ('Near', 12), ('Next', 35), ('Mid', 80), ('Far', 150), ('Away', 210)]:
-        db.execute(insert(CityTable).values(name=name, norm=name.lower(), lat=km / 111.2, lon=30))
+        db.execute(insert(CityTable).values(name=name, norm=name.lower(), country='Украина', lat=km / 111.2, lon=30))
     for uid, city, age in [(2, 'Away', 30), (3, 'Far', 40), (4, 'Mid', 37), (5, 'Next', 30),
                            (6, 'Near', 35), (7, 'Киев', 34), (8, 'Киев', 32)]:
         db.execute(insert(UsersTable), profile(uid, city=city, age=age))
@@ -77,6 +77,21 @@ def test_exhaust_tiers_before_widening(db):
         assert candidate.user_id == uid and impression
     assert find_next_profile(1) is None
     assert find_next_profile(1, expanded=True).user_id == 2
+
+
+def test_namesakes_are_not_local_and_legacy_points_do_not_set_distance(db):
+    for i, lat, region in [(101, 50, 'North'), (102, 40, 'South')]:
+        db.execute(insert(CityTable).values(id=i, name='Same', norm=str(i), lat=lat, lon=30,
+                                           country='Ukraine', region=region))
+    db.execute(update(UsersTable).values(city='Same', city_id=101))
+    db.execute(insert(UsersTable), profile(2, city='Same', city_id=102))
+    db.execute(insert(CityTable).values(name='Near', norm='legacy', lat=50.01, lon=30))
+    db.execute(insert(UsersTable), profile(3, city='Near'))
+    assert find_next_profile(1) is None
+    db.execute(insert(CityTable).values(name='Near', norm='verified', lat=50.1, lon=30, country='Ukraine'))
+    assert find_next_profile(1).user_id == 3
+    db.execute(insert(UsersTable), profile(4, city='Другое написание', city_id=101))
+    assert find_next_profile(1).user_id == 4
 
 
 @pytest.mark.parametrize('fields', [dict(sex=True, find_sex='any'), dict(find_sex='female'),
