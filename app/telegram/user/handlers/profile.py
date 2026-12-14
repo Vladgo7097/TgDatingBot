@@ -190,12 +190,16 @@ def _update_profile(user_id: int, *, update_media: bool = True, **fields):
     if not user:
         return None
     new_version = _next_profile_version(user)
+    significant = not update_media or any(
+        key in fields and fields[key] != getattr(user, key) for key in ('age', 'sex', 'city', 'text')
+    )
     # Правка анкеты не должна снимать бан: заблокированный иначе становился
     # одобренным и снова проходил проверки в поиске/свайпах.
     banned = user.moderation_status == "rejected"
     Store.user.update(
         user.id,
         profile_version=new_version,
+        consent_version=(user.consent_version or 1) + int(significant),
         is_approved=not banned,
         moderation_status="rejected" if banned else "approved",
         **fields,

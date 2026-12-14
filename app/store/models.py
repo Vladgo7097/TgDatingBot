@@ -327,6 +327,7 @@ class ViewTable(BaseTable):
     target_user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("Users.user_id"), nullable=False)
     # идентификатор конкретного показа
     impression_id: Mapped[str] = mapped_column(Text, nullable=False)
+    target_consent_version: Mapped[int | None] = mapped_column(Integer)
 
 
 class PaymentTable(BaseTable):

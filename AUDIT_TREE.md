@@ -20,8 +20,8 @@ TgDatingBot/
 │   │   │   ├── ComplaintsRepository.claim_next          — fixed (2026-11-29)
 │   │   │   └── ComplaintsRepository.get_by_admin_message_id — fixed (ответ по admin_id, 2026-11-30)
 │   │   └── elastic/matcher.py
-│   │       ├── find_next_profile — fixed (забаненные не ищут, 2026-11-30)
-│   │       └── _fetch_candidates — fixed (search_after, 2026-11-29)
+│   │       ├── _select_profile — заблокированные не ищут (2026-11-30)
+│   │       └── _CANDIDATES — полная выдача по этапам, взаимные предпочтения и сроки повторных показов (2026-12-14)
 │   ├── telegram/
 │   │   ├── admin/handlers/
 │   │   │   ├── reports.py — повторная отправка ежедневного отчёта после сбоя (2026-12-14)
@@ -37,7 +37,7 @@ TgDatingBot/
 │   │   │   ├── search.py/likes.py — кастомные эмодзи действий (2026-11-30)
 │   │   │   └── profile.py (keyboards) — кастомные эмодзи сценариев и семьи (2026-12-01)
 │   │   └── utilits/
-│   │       ├── matching.py — забаненный не может свайпать; свайп не коммитится при отказе (2026-11-30)
+│   │       ├── matching.py — проверка перед записью реакции (2026-11-30), повторная реакция после пропуска (2026-12-14)
 │   │       └── es_sync.py  — outbox вместо прямых записей в ES (2026-11-29)
 │   └── utilits/city.py — Photon для координат, Open-Meteo для названий городов (2026-11-30)
 └── scripts/check_audit_tree.py — валидатор реестра

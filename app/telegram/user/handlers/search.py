@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -11,7 +12,7 @@ from aiogram.types import (
 
 from store import Store
 from store.analytics import observe
-from store.elastic import find_next_profile
+from store.elastic import reserve_next_profile
 from telegram.user.keyboards.search import limit_keyboard, search_keyboard
 from telegram.utilits.send_profile import format_text
 from telegram.utilits.anon_media import get_anonymous_media_path
@@ -102,7 +103,7 @@ async def _send_match_messages(
     await observe("contacts" if sent == 2 else "contact_error", user_id, peer_id=target_user_id)
 
 
-async def _empty_feed(callback: CallbackQuery, viewer) -> None:
+async def _empty_feed(callback: CallbackQuery, viewer, *, expanded=False) -> None:
     """Понятный cold-start: пригласить друзей и/или создать свою анкету."""
     buttons: list[list[InlineKeyboardButton]] = []
     try:
@@ -132,11 +133,15 @@ async def _empty_feed(callback: CallbackQuery, viewer) -> None:
             "Пока нет анкет рядом. Создайте свою анкету — и другие смогут "
             "найти вас, а вы — пригласить друзей."
         )
+    elif expanded:
+        text = "Пока нет новых подходящих анкет. Загляните позже или пригласите друзей."
+        buttons.insert(0, [InlineKeyboardButton(text="Искать рядом", callback_data="user:main_menu:search")])
     else:
         text = (
-            "Пока нет подходящих анкет рядом. Пригласите друзей — "
-            "как только они создадут анкеты, они появятся здесь."
+            "Подходящие анкеты рядом закончились. Расширить поиск на все города "
+            "и любой возраст от 18 лет? Взаимные предпочтения сохранятся."
         )
+        buttons.insert(0, [InlineKeyboardButton(text="🌍 Расширить поиск", callback_data="user:search:expand")])
 
     await callback.message.answer(
         text,
@@ -151,16 +156,20 @@ async def _send_next_profile(callback: CallbackQuery):
         await callback.message.answer("Профиль не найден.")
         return
 
-    # Сначала проверяем, есть ли вообще анкета: лимит не должен срабатывать на пустом поиске
-    candidate = find_next_profile(viewer_id)
-    if not candidate:
-        await observe("empty", viewer_id, key=getattr(callback, "id", None))
-        await _empty_feed(callback, viewer)
+    if viewer.moderation_status == 'rejected':
+        await callback.message.answer('Ваша анкета заблокирована.')
         return
-
+    expanded = callback.data == 'user:search:expand' or callback.data.endswith(':wide')
     limit = None if _has_active_subscription(viewer) else FREE_VIEW_LIMIT_TOTAL
     since = None if limit is None else _utc_day_start()
-    impression_id = Store.view.reserve(viewer_id, candidate.user_id, limit, since)
+    candidate, impression_id = await asyncio.to_thread(
+        reserve_next_profile, viewer_id, limit, since, expanded=expanded,
+    )
+    if not candidate:
+        await observe("empty", viewer_id, key=getattr(callback, "id", None))
+        await _empty_feed(callback, viewer, expanded=expanded)
+        return
+
     if impression_id is None:
         await callback.message.answer(
             "Хочешь увидеть все анкеты и узнать, кто ставит тебе лайки?\nТогда приглашаем в нашу Премиум версию",
@@ -170,16 +179,13 @@ async def _send_next_profile(callback: CallbackQuery):
         await observe("paywall", viewer_id, key=getattr(callback, "id", None), source="search")
         return
 
-    medias = Store.media.list(user_id=candidate.user_id)
-    file_paths = [media.path for media in medias] if medias else []
-    if candidate.is_anonymous and viewer_id != candidate.user_id:
-        file_paths = [get_anonymous_media_path(candidate.sex)]
     try:
-        await callback.message.delete()
-    except Exception:
-        pass
-    keyboard = search_keyboard(candidate.user_id, impression_id)
-    try:
+        if candidate.is_anonymous:
+            file_paths = [get_anonymous_media_path(candidate.sex)]
+        else:
+            medias = Store.media.list(user_id=candidate.user_id)
+            file_paths = [media.path for media in medias]
+        keyboard = search_keyboard(candidate.user_id, impression_id, expanded=expanded)
         try:
             await send_rich_profile(
                 callback.bot,
@@ -197,15 +203,22 @@ async def _send_next_profile(callback: CallbackQuery):
                 reply_markup=keyboard,
                 file_paths=file_paths,
             )
-        track("search_shown")
-        await observe("view", viewer_id, peer_id=candidate.user_id, key=impression_id, source="search")
     except Exception as e:
         # Если показать анкету не удалось — квота возвращается
         logger.warning(f"[search] Не удалось показать анкету: {e}")
         Store.view.release(impression_id)
+        await callback.message.answer("Не удалось показать анкету. Попробуйте ещё раз.")
+        return
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+    track("search_shown")
+    await observe("view", viewer_id, peer_id=candidate.user_id, key=impression_id, source="search")
 
 
 @router.callback_query(F.data == "user:main_menu:search")
+@router.callback_query(F.data == "user:search:expand")
 async def cb_search(callback: CallbackQuery):
     await callback.answer()
     user = Store.user.get_by_user_id(callback.from_user.id)
@@ -217,61 +230,34 @@ async def cb_search(callback: CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("user:search:like:"))
-async def cb_like(callback: CallbackQuery):
-    await callback.answer()
+@router.callback_query(F.data.startswith("user:search:dislike:"))
+async def cb_search_reaction(callback: CallbackQuery):
     viewer_id = callback.from_user.id
-    viewer = Store.user.get_by_user_id(viewer_id)
-    if not viewer:
-        await _send_next_profile(callback)
-        return
-
     parts = callback.data.split(":")
     try:
         target_user_id = int(parts[3])
     except (ValueError, IndexError):
-        await _send_next_profile(callback)
+        await callback.answer("Карточка устарела. Откройте поиск заново.")
         return
     impression_id = parts[4] if len(parts) > 4 else None
     target = Store.user.get_by_user_id(target_user_id)
-    if not target:
-        await _send_next_profile(callback)
+    if not target or not impression_id:
+        await callback.answer("Карточка устарела. Откройте поиск заново.")
         return
 
-    _, is_match, match_id = register_swipe(
+    created, is_match, match_id = await asyncio.to_thread(
+        register_swipe,
         viewer_id,
         target_user_id,
         target.profile_version,
-        action=1,
+        action=int(parts[2] == 'like'),
         impression_id=impression_id,
         target_consent_version=target.consent_version,
     )
+    if not created:
+        await callback.answer("Реакция уже учтена или анкета изменилась. Откройте поиск заново.")
+        return
+    await callback.answer()
     if is_match:
         await _send_match_messages(callback.bot, viewer_id, target_user_id, match_id)
-    await _send_next_profile(callback)
-
-
-@router.callback_query(F.data.startswith("user:search:dislike:"))
-async def cb_dislike(callback: CallbackQuery):
-    await callback.answer()
-    parts = callback.data.split(":")
-    try:
-        target_user_id = int(parts[3])
-    except (ValueError, IndexError):
-        await _send_next_profile(callback)
-        return
-    impression_id = parts[4] if len(parts) > 4 else None
-    target = Store.user.get_by_user_id(target_user_id)
-    if not target:
-        await _send_next_profile(callback)
-        return
-
-    register_swipe(
-        callback.from_user.id,
-        target_user_id,
-        target.profile_version,
-        action=0,
-        impression_id=impression_id,
-        target_consent_version=target.consent_version,
-    )
-
     await _send_next_profile(callback)

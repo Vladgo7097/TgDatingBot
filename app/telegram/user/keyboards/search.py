@@ -17,8 +17,10 @@ def limit_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def search_keyboard(target_user_id: int, impression_id: str | None = None) -> InlineKeyboardMarkup:
+def search_keyboard(target_user_id: int, impression_id: str | None = None, *, expanded=False) -> InlineKeyboardMarkup:
     suffix = f":{impression_id}" if impression_id else ""
+    if expanded:
+        suffix += ':wide'
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [

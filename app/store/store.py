@@ -217,6 +217,11 @@ class Store:
             conn.execute(
                 text('ALTER TABLE "Swipes" ADD COLUMN IF NOT EXISTS target_consent_version INTEGER')
             )
+            conn.execute(text('ALTER TABLE "Views" ADD COLUMN IF NOT EXISTS target_consent_version INTEGER'))
+            # Old impressions have no snapshot. Preserve their cooldown until the next edit.
+            conn.execute(text('''UPDATE "Views" v SET target_consent_version = u.consent_version
+                FROM "Users" u WHERE v.target_user_id = u.user_id AND v.target_consent_version IS NULL
+                  AND v.created_at > (now() AT TIME ZONE 'UTC') - interval '7 days' '''))
             conn.execute(
                 text('ALTER TABLE "Users" ADD COLUMN IF NOT EXISTS last_star_charge_id TEXT')
             )
@@ -307,6 +312,8 @@ class Store:
                 ("ix_botstarts_created_at", "BotStarts", "created_at"),
                 ("ix_botforbidden_created_at", "BotForbiddenEvents", "created_at"),
                 ("ix_views_user_created", "Views", "user_id, created_at"),
+                ("ix_views_pair_time", "Views", "user_id, target_user_id, created_at"),
+                ("ix_users_search", "Users", "sex, age"),
                 ("ix_swipes_target", "Swipes", "target_user_id"),
                 ("ix_users_moderation", "Users", "moderation_status"),
                 ("ix_matches_first", "Matches", "first_user_id"),
