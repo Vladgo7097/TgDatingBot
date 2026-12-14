@@ -10,12 +10,21 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    InputMediaVideo,
+    InputRichBlockDivider,
+    InputRichBlockParagraph,
+    InputRichBlockSectionHeading,
+    InputRichMessage,
     Message,
 )
 
 from store import Store
 from telegram.admin.states.admin import AdminParticipantsStates
+from telegram.utilits.custom_emoji import plain_text
+from telegram.utilits.rich_profile import profile_media_blocks, PROFILE_SECTIONS
+from telegram.utilits.send import _get_file_type, _normalize_file_path
 from telegram.utilits.rich_messages import EditRichMessageText, SendRichMessage
+from telegram.utilits.tg_safe import safe_delete
 
 router = Router()
 PAGE_SIZE = 8
@@ -59,6 +68,26 @@ async def _send_rich_or_fallback(target, markdown: str, html_text: str, reply_ma
     except TelegramBadRequest:
         return await target.answer(html_text, parse_mode='HTML', reply_markup=reply_markup)
 
+def _summary(participant, user):
+    account = f"@{participant.username}" if participant.username else f"ID {participant.user_id}"
+    if not user:
+        return account, "📭 без анкеты"
+    name = ' '.join(plain_text(user.name).split()) or account
+    city = ' '.join(plain_text(user.city).split())
+    title = f"{name[:32]}, {user.age}" if user.age else name[:32]
+    if city:
+        title += f" · {city[:32]}"
+    if user.moderation_status == 'pending':
+        state = '⏳ ожидает модерации'
+    elif user.moderation_status == 'rejected':
+        state = '🚫 заблокирована'
+    elif not user.is_enabled:
+        state = '⏸ выключена'
+    else:
+        state = '✅ активна'
+    return title, state
+
+
 def _rich_list_text(status, total, all_count, profile_count, search, rows):
     lines = [
         '## 👥 Участники',
@@ -79,19 +108,10 @@ def _rich_list_text(status, total, all_count, profile_count, search, rows):
             participant.created_at.strftime("%d.%m.%Y")
             if participant.created_at else "дата неизвестна"
         )
-        if not user:
-            state = '📭 без анкеты'
-        elif user.moderation_status == 'pending':
-            state = '⏳ ожидает модерации'
-        elif user.moderation_status == 'rejected':
-            state = '🚫 заблокирован'
-        elif not user.is_enabled:
-            state = '⏸ анкета выключена'
-        else:
-            state = '✅ активен'
+        title, state = _summary(participant, user)
         lines.append(
-            f'• **{participant.user_id}** · {_rich_safe(username)} · {state}\n'
-            f'  {_ce(EMOJI_DATE, "📅")} {created}'
+            f'**{_rich_safe(title)}** · {state}\n'
+            f'{participant.user_id} · {_rich_safe(username)} · {_ce(EMOJI_DATE, "📅")} {created}'
         )
     if not rows:
         lines.append('_Ничего не найдено. Измените фильтр или поиск._')
@@ -107,19 +127,9 @@ def _keyboard(status: str, page: int, total: int, rows):
     ]]
 
     for participant, user in rows:
-        username = f"@{participant.username}" if participant.username else "без username"
-        if not user:
-            state = "📝 без анкеты"
-        elif user.moderation_status == "pending":
-            state = "⏳ модерация"
-        elif user.moderation_status == "rejected":
-            state = "🚫 заблокирован"
-        elif not user.is_enabled:
-            state = "⏸ анкета выключена"
-        else:
-            state = "✅ активен"
+        title, state = _summary(participant, user)
         keyboard.append([InlineKeyboardButton(
-            text=f"{'👤' if user else '📭'} {participant.user_id} · {username} · {state}"[:64],
+            text=f"{state.split()[0]} {title}"[:64],
             callback_data=f"admin:panel:participants:user:{participant.user_id}",
         )])
 
@@ -185,19 +195,10 @@ def _participant_list_text(status: str, page: int, total: int, all_count: int,
                 participant.created_at.strftime("%d.%m.%Y")
                 if participant.created_at else "дата неизвестна"
             )
-            if not user:
-                state = "📭 без анкеты"
-            elif user.moderation_status == "pending":
-                state = "⏳ ожидает модерации"
-            elif user.moderation_status == "rejected":
-                state = "🚫 заблокирован"
-            elif not user.is_enabled:
-                state = "⏸ анкета выключена"
-            else:
-                state = "✅ активен"
+            title, state = _summary(participant, user)
             lines.append(
-                f"• <b>{escape(str(participant.user_id))}</b> · "
-                f"{escape(username)}\n  {state} · {_ce_html(EMOJI_DATE, '📅')} {created}"
+                f"<b>{escape(title)}</b> · {state}\n"
+                f"<code>{participant.user_id}</code> · {escape(username)} · {_ce_html(EMOJI_DATE, '📅')} {created}"
             )
     else:
         lines.append("Ничего не найдено. Попробуйте изменить фильтр или поисковый запрос.")
@@ -213,6 +214,7 @@ async def _show(target, state: FSMContext, status: str = "all", page: int = 0,
     total = Store.start.count_participants(status=status, search=search)
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(max(0, page), pages - 1)
+    await state.update_data(participants_status=status, participants_page=page)
     rows = Store.start.list_participants(
         status=status, search=search, limit=PAGE_SIZE, offset=page * PAGE_SIZE
     )
@@ -241,12 +243,23 @@ async def _show(target, state: FSMContext, status: str = "all", page: int = 0,
             except TelegramBadRequest as fallback_exc:
                 if "message is not modified" in str(fallback_exc).lower():
                     return
+    if edit:
+        await safe_delete(target.bot, target.chat.id, target.message_id)
     await _send_rich_or_fallback(target, rich_text, text, markup)
 
 
+@router.callback_query(F.data == "admin:panel:participants:back")
 @router.callback_query(F.data == "admin:panel:participants")
 async def open_participants(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
+    data = await state.get_data()
+    for message_id in data.get("participants_detail_ids", []):
+        await safe_delete(callback.bot, callback.message.chat.id, message_id)
+    await state.update_data(participants_detail_ids=[])
+    if callback.data.endswith(":back"):
+        await _show(callback.message, state, data.get("participants_status", "all"),
+                    data.get("participants_page", 0), edit=True)
+        return
     await state.update_data(participants_search=None)
     await _show(callback.message, state, edit=True)
 
@@ -273,8 +286,13 @@ async def page_participants(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "admin:panel:participants:search")
 async def start_search(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
+    await safe_delete(callback.bot, callback.message.chat.id, callback.message.message_id)
+    prompt = await callback.bot.send_message(
+        chat_id=callback.message.chat.id,
+        text="🔎 Отправьте Telegram ID или username для поиска.",
+    )
+    await state.update_data(participants_prompt_id=prompt.message_id)
     await state.set_state(AdminParticipantsStates.waiting_search)
-    await callback.message.answer("🔎 Отправьте Telegram ID или username для поиска.")
 
 
 @router.callback_query(F.data == "admin:panel:participants:clear_search")
@@ -286,13 +304,16 @@ async def clear_search(callback: CallbackQuery, state: FSMContext):
 
 @router.message(AdminParticipantsStates.waiting_search)
 async def receive_search(message: Message, state: FSMContext):
+    data = await state.get_data()
     query = (message.text or "").strip().lstrip("@")
     if not query:
         await message.answer("Введите Telegram ID или username текстом.")
         return
+    await safe_delete(message.bot, message.chat.id, data.get("participants_prompt_id"))
     await state.set_state(None)
-    await state.update_data(participants_search=query)
+    await state.update_data(participants_search=query, participants_prompt_id=None)
     await _show(message, state)
+    await safe_delete(message.bot, message.chat.id, message.message_id)
 
 
 @router.callback_query(F.data == "admin:panel:participants:noop")
@@ -301,13 +322,19 @@ async def participants_noop(callback: CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("admin:panel:participants:user:"))
-async def participant_detail(callback: CallbackQuery):
+async def participant_detail(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     user_id = int(callback.data.rsplit(":", 1)[-1])
     row = Store.start.get_participant(user_id)
     if not row:
         await callback.message.answer("Участник не найден.")
         return
+
+    data = await state.get_data()
+    for message_id in data.get("participants_detail_ids", []):
+        await safe_delete(callback.bot, callback.message.chat.id, message_id)
+    extra_ids: list[int] = []
+    chat_id = callback.message.chat.id
 
     participant, user = row
     username = f"@{participant.username}" if participant.username else "без username"
@@ -318,7 +345,7 @@ async def participant_detail(callback: CallbackQuery):
     buttons = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text="↩️ К списку участников",
-            callback_data="admin:panel:participants",
+            callback_data="admin:panel:participants:back",
         )],
         [InlineKeyboardButton(
             text="🏠 В админ-панель",
@@ -342,66 +369,97 @@ async def participant_detail(callback: CallbackQuery):
             "У пользователя пока нет заполненной анкеты."
         )
         await _send_rich_or_fallback(callback.message, rich, fallback, buttons)
+        await safe_delete(callback.bot, chat_id, callback.message.message_id)
+        await state.update_data(participants_detail_ids=extra_ids)
         return
 
-    moderation = MODERATION_LABELS.get(
-        user.moderation_status, escape(user.moderation_status or "неизвестно")
-    )
-    enabled = "включена" if user.is_enabled else "выключена"
-    rich = (
-        "## 👤 Карточка участника\n\n"
-        f"**🆔 ID:** {user.user_id}\n"
-        f"**🔗 Username:** {_rich_safe(username)}\n"
-        f"**👤 Имя:** {_rich_safe(user.name)}\n"
-        f"**🎂 Возраст:** {user.age if user.age is not None else '—'}\n"
-        f"**📍 Город:** {_rich_safe(user.city)}\n"
-        f"**📋 Статус:** {moderation}\n"
-        f"**👁 Анкета:** {enabled}\n"
-        f"**{_ce(EMOJI_DATE, '📅')} Регистрация:** {registered}\n"
-        f"**🧩 Версия анкеты:** {user.profile_version}"
-    )
-    fallback = (
-        "👤 <b>Карточка участника</b>\n\n"
-        f"🆔 ID: <code>{user.user_id}</code>\n"
-        f"🔗 Username: {escape(username)}\n"
-        f"👤 Имя: {escape(user.name or '—')}\n"
-        f"🎂 Возраст: {user.age if user.age is not None else '—'}\n"
-        f"📍 Город: {escape(user.city or '—')}\n"
-        f"📋 Статус: {moderation}\n"
-        f"👁 Анкета: {enabled}\n"
-        f"{_ce_html(EMOJI_DATE, '📅')} Регистрация: {registered}\n"
-        f"🧩 Версия анкеты: {user.profile_version}"
-    )
-    await _send_rich_or_fallback(callback.message, rich, fallback, buttons)
-    media = Store.media.list(user_id=user.user_id, limit=100)
-    photos = [
-        item for item in media
-        if item.profile_version == user.profile_version
-        and Path(item.path).is_file()
-        and Path(item.path).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-    ]
-    if photos:
-        album = [
-            InputMediaPhoto(media=FSInputFile(item.path))
-            for item in photos[:10]
-        ]
-        if len(album) == 1:
-            await callback.message.answer_photo(album[0].media)
-        else:
-            await callback.message.answer_media_group(album)
+    media = Store.media.list(user_id=user_id, profile_version=user.profile_version)
+    paths = []
+    for item in media:
+        path = _normalize_file_path(item.path)
+        if path and Path(path).is_file() and _get_file_type(path) in {"photo", "video"}:
+            paths.append(path)
 
-    if user.text:
-        rich_description = (
-            "<b>📝 Описание анкеты</b>"
-            f"<blockquote expandable>{escape(user.text)}</blockquote>"
+    sections = _card_sections(user, username, registered)
+    blocks = []
+    for index, (title, body) in enumerate(sections):
+        if index == 1:
+            blocks.extend(profile_media_blocks(paths, single_photo=True))
+        if index == len(sections) - 1:
+            blocks.append(InputRichBlockDivider())
+        blocks.append(InputRichBlockSectionHeading(text=title, size=3 if index else 2))
+        blocks.append(InputRichBlockParagraph(text=body))
+    try:
+        await callback.bot.send_rich_message(
+            chat_id=chat_id, rich_message=InputRichMessage(blocks=blocks),
+            reply_markup=buttons, protect_content=True,
         )
+    except TelegramBadRequest:
+        extra_ids = await _fallback_card(callback.bot, chat_id, sections, paths, buttons)
+    await state.update_data(participants_detail_ids=extra_ids)
+    await safe_delete(callback.bot, chat_id, callback.message.message_id)
+
+
+def _card_sections(user, username, registered):
+    name = plain_text(user.name) or 'Без имени'
+    title = f"{name}, {user.age}" if user.age else name
+    sex = 'Мужчина' if user.sex else 'Женщина'
+    looking_for = {'male': 'мужчину', 'female': 'женщину', 'any': 'без предпочтений'}
+    info = f"📍 {plain_text(user.city) or 'Город не указан'} · {sex}"
+    if user.find_sex in looking_for:
+        info += f"\nИщет: {looking_for[user.find_sex]}"
+    sections = [(title, info)]
+    for part in plain_text(user.text).split('\n\n'):
+        if not part.strip():
+            continue
+        label, separator, value = part.strip().partition(':')
+        if separator and label in PROFILE_SECTIONS:
+            sections.append((PROFILE_SECTIONS[label], value.strip() or '—'))
+        elif len(sections) == 1:
+            sections.append(('О себе', part.strip()))
+        else:
+            heading, previous = sections[-1]
+            sections[-1] = (heading, f'{previous}\n\n{part.strip()}')
+
+    moderation = MODERATION_LABELS.get(user.moderation_status, 'Статус неизвестен')
+    enabled = 'включена' if user.is_enabled else 'выключена'
+    anonymous = ' · анонимная' if user.is_anonymous else ''
+    sections.append(('Данные участника', (
+        f'{username} · ID {user.user_id}\n'
+        f'{moderation} · анкета {enabled}{anonymous}\n'
+        f'📅 Регистрация: {registered}\nВерсия анкеты: {user.profile_version}'
+    )))
+    return sections
+
+
+async def _fallback_card(bot, chat_id, sections, paths, buttons):
+    extra_ids = []
+    for start in range(0, len(paths), 10):
+        album = []
+        for path in paths[start:start + 10]:
+            kind = InputMediaPhoto if _get_file_type(path) == 'photo' else InputMediaVideo
+            album.append(kind(media=FSInputFile(path)))
         try:
-            await callback.bot(SendRichMessage(
-                chat_id=callback.message.chat.id,
-                rich_message={"html": rich_description},
-            ))
+            if len(album) > 1:
+                sent = await bot.send_media_group(chat_id=chat_id, media=album, protect_content=True)
+                extra_ids.extend(message.message_id for message in sent)
+            elif isinstance(album[0], InputMediaPhoto):
+                photo = await bot.send_photo(chat_id=chat_id, photo=album[0].media, protect_content=True)
+                extra_ids.append(photo.message_id)
+            else:
+                video = await bot.send_video(chat_id=chat_id, video=album[0].media, protect_content=True)
+                extra_ids.append(video.message_id)
         except TelegramBadRequest:
-            await callback.message.answer(
-                f"📝 <b>Описание анкеты</b>\n{escape(user.text)}",
-                parse_mode="HTML",
-            )
+            sections = [*sections, ('Медиа', 'Не удалось загрузить часть файлов.')]
+            break
+
+    text = '\n\n'.join(f'{title}\n{body}' for title, body in sections)
+    for start in range(0, len(text), 4000):
+        last = start + 4000 >= len(text)
+        message = await bot.send_message(
+            chat_id=chat_id, text=text[start:start + 4000], parse_mode=None,
+            reply_markup=buttons if last else None, protect_content=True,
+        )
+        if not last:
+            extra_ids.append(message.message_id)
+    return extra_ids
