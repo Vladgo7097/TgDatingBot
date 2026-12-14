@@ -13,7 +13,8 @@ from store.models import AnalyticsEvent, DailyActivity, ReportSubscription, User
 from store.repositories import PaymentsRepository
 from store.reports import bounds, load
 from telegram.admin.handlers import panel
-from telegram.admin.handlers.reports import claim_reports
+from telegram.admin.handlers import reports
+from telegram.admin.handlers.reports import claim_reports, finish_report
 from telegram.user.handlers import likes, search
 from telegram.utilits.dashboard import chart, render
 
@@ -30,6 +31,22 @@ def test_kyiv_yesterday_has_23_hours_at_spring_transition():
     start, stop = bounds('yesterday', datetime(2025, 3, 31, 12))
     assert start == datetime(2025, 3, 29, 22)
     assert stop - start == timedelta(hours=23)
+
+
+@pytest.mark.parametrize('now, hours', [(datetime(2025, 3, 31, 12), 23), (datetime(2025, 10, 27, 12), 25)])
+def test_trend_counts_elapsed_kyiv_hours(db, now, hours):
+    events = AnalyticsEvent.__table__
+    db.execute(events.insert().values(kind='collection_started', created_at=datetime(2025, 1, 1)))
+    if hours == 25:
+        for hour in (0, 1):
+            db.execute(events.insert().values(kind='match', created_at=datetime(2025, 10, 26, hour, 15)))
+    trend = load(db, 'trend', 'yesterday', now)
+    assert len(trend['buckets']) == hours
+    repeated = [row[3] for row in trend['buckets'] if row[0].hour == 3]
+    assert repeated == ([1, 1] if hours == 25 else [])
+    if hours == 25:
+        text = render('trend', 'yesterday', trend)
+        assert '03:00 +0300' in text and '03:00 +0200' in text
 
 
 def test_funnel_requires_order_and_counts_both_people(db):
@@ -123,12 +140,36 @@ def test_direct_match_includes_text_fallback(monkeypatch):
 
 def test_report_claim_survives_worker_restart(db):
     engine = SimpleNamespace(begin=lambda: nullcontext(db))
-    day = datetime(2041, 1, 1).date()
+    now = datetime(2041, 1, 1, 7)
+    day = now.date()
     uid = 984222111
     db.execute(ReportSubscription.__table__.insert().values(user_id=uid))
-    assert uid in claim_reports(day, engine)
-    assert uid not in claim_reports(day, engine)
-    assert uid in claim_reports(day + timedelta(days=1), engine)
+
+    def claims(stamp):
+        return [r for r in claim_reports(stamp.date(), engine, stamp) if r.user_id == uid]
+
+    first, = claims(now)
+    assert not claims(now + timedelta(minutes=1))
+    retry, = claims(now + timedelta(minutes=5))
+    finish_report(first, day, engine)
+    assert db.scalar(select(ReportSubscription.last_report).where(ReportSubscription.user_id == uid)) is None
+    finish_report(retry, day, engine)
+    assert not claims(now + timedelta(hours=1))
+    assert claims(now + timedelta(days=1))
+
+
+def test_report_only_marked_after_success(monkeypatch):
+    claim = SimpleNamespace(user_id=7)
+    day = datetime(2041, 1, 1).date()
+    monkeypatch.setattr(reports, '_is_super_admin', lambda uid: True)
+    monkeypatch.setattr(reports, 'show_dashboard', AsyncMock(side_effect=[TimeoutError(), 123]))
+    completed = []
+    monkeypatch.setattr(reports, 'finish_report', lambda *args: completed.append(args))
+    with pytest.raises(TimeoutError):
+        asyncio.run(reports.send_report(None, claim, day))
+    assert not completed
+    asyncio.run(reports.send_report(None, claim, day))
+    assert completed == [(claim, day)]
 
 
 def test_duplicate_stars_and_refund_are_counted_once(db):

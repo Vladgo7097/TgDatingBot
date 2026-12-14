@@ -12,7 +12,7 @@ from aiogram.types import (
 
 from store import Store
 from store.reports import PERIODS, STAGES, load, local
-from telegram.utilits.dashboard import PAGES, chart, keyboard, rate, render
+from telegram.utilits.dashboard import PAGES, chart, keyboard, rate, render, trend_format
 from telegram.utilits.tg_safe import safe_delete
 
 
@@ -134,7 +134,7 @@ def content(page, period, data, owner):
         if counters:
             yield details("Счётчики за всё время", metrics("Событие", *counters))
     elif page == "trend" and data["buckets"]:
-        fmt = {"hour": "%H:%M", "day": "%d.%m", "month": "%m.%y"}[data["grain"]]
+        fmt = trend_format(data)
         picture = BufferedInputFile(chart(data), filename="stats.png")
         yield InputRichBlockPhoto(photo=InputMediaPhoto(media=picture))
         rows = [(stamp.strftime(fmt), a, b, m, d) for stamp, a, b, m, d in data["buckets"]]

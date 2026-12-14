@@ -38,6 +38,13 @@ def rate(n, total):
     return f"{n / total:.1%}" if total else "—"
 
 
+def trend_format(data):
+    if data['grain'] == 'hour':
+        offsets = {row[0].utcoffset() for row in data['buckets']}
+        return '%H:%M %z' if len(offsets) > 1 else '%H:%M'
+    return '%d.%m' if data['grain'] == 'day' else '%m.%y'
+
+
 def render(page, period, data, owner=False):
     if page == "personal":
         views, seen, likes, received, matches, active = data
@@ -124,7 +131,7 @@ def render(page, period, data, owner=False):
         lines.extend(f"{k}   {v}" for k,v in sorted(Store.metrics.get_all().items()))
     elif page == "trend":
         lines += ["", "Запуски · анкеты · мэтчи · обмены контактами"]
-        fmt = {"hour": "%H:%M", "day": "%d.%m", "month": "%m.%y"}[data["grain"]]
+        fmt = trend_format(data)
         lines.extend(f"{stamp:{fmt}}    {a}  ·  {b}  ·  {m}  ·  {d}" for stamp,a,b,m,d in data["buckets"])
         if len(data["buckets"]) == 31 and period == "all":
             lines.append("Последние 31 месяц")

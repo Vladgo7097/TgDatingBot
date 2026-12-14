@@ -142,17 +142,21 @@ def load(conn, page, period, now=None, user_id=None):
     elif page == "trend":
         grain = "hour" if period in ("today", "yesterday") else "month" if period == "all" else "day"
         result["grain"] = grain
-        params.update(grain=grain, first=max(since, lo))
+        # Hourly buckets must follow elapsed time, including both occurrences of
+        # the same local hour in autumn. Days and months follow Kyiv's calendar.
+        params.update(grain=grain, first=max(since, lo), zone='UTC' if grain == 'hour' else 'Europe/Kyiv')
         result["buckets"] = rows('''WITH totals AS (
-            SELECT date_trunc(:grain,(created_at AT TIME ZONE 'UTC') AT TIME ZONE 'Europe/Kyiv') AS bucket,
+            SELECT date_trunc(:grain,(created_at AT TIME ZONE 'UTC') AT TIME ZONE :zone) AS bucket,
               count(*) FILTER (WHERE kind='start') AS starts, count(*) FILTER (WHERE kind='profile') AS profiles,
               count(*) FILTER (WHERE kind='match') AS matches, count(*) FILTER (WHERE kind='contacts') AS contacts
             FROM "AnalyticsEvents" WHERE created_at>=:first AND created_at<:hi GROUP BY 1)
             SELECT bucket, coalesce(starts,0),coalesce(profiles,0),coalesce(matches,0),coalesce(contacts,0)
-            FROM generate_series(date_trunc(:grain,(CAST(:first AS timestamp) AT TIME ZONE 'UTC') AT TIME ZONE 'Europe/Kyiv'),
-              ((CAST(:hi AS timestamp)-interval '1 microsecond') AT TIME ZONE 'UTC') AT TIME ZONE 'Europe/Kyiv',
+            FROM generate_series(date_trunc(:grain,(CAST(:first AS timestamp) AT TIME ZONE 'UTC') AT TIME ZONE :zone),
+              ((CAST(:hi AS timestamp)-interval '1 microsecond') AT TIME ZONE 'UTC') AT TIME ZONE :zone,
               CAST('1 ' || :grain AS interval)) AS series(bucket) LEFT JOIN totals USING(bucket)
             ORDER BY bucket DESC LIMIT 31''')[::-1]
+        if grain == 'hour':
+            result['buckets'] = [(local(stamp), *values) for stamp, *values in result['buckets']]
     elif page == "system":
         result["outbox"] = one('''SELECT count(*) FILTER (WHERE status='pending'),
             count(*) FILTER (WHERE status='failed') FROM "Outbox"''')

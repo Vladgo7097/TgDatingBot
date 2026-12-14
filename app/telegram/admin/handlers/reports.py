@@ -1,6 +1,7 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert
 
@@ -10,6 +11,7 @@ from store.analytics import KYIV
 from store.models import ReportSubscription as Subscription
 from telegram.admin.handlers.admins import _is_super_admin
 from telegram.utilits.rich_dashboard import show_dashboard
+from utilits.dt import utc_now
 
 
 def subscription(user_id, action=None):
@@ -24,11 +26,43 @@ def subscription(user_id, action=None):
         return conn.scalar(select(Subscription.id).where(Subscription.user_id == user_id)) is not None
 
 
-def claim_reports(day, engine=None):
+def claim_reports(day, engine=None, now=None):
+    # Lease each delivery so a crash before Telegram accepts it is recoverable.
+    now = now or utc_now()
+    retry_at = now + timedelta(minutes=5)
     with (engine or Store.engine).begin() as conn:
-        return list(conn.scalars(update(Subscription).where(
-            Subscription.last_report.is_(None) | (Subscription.last_report < day)
-        ).values(last_report=day).returning(Subscription.user_id)))
+        return conn.execute(update(Subscription).where(
+            Subscription.last_report.is_(None) | (Subscription.last_report < day),
+            Subscription.retry_at.is_(None) | (Subscription.retry_at <= now),
+        ).values(retry_at=retry_at).returning(
+            Subscription.id, Subscription.user_id, Subscription.retry_at
+        )).all()
+
+
+def finish_report(claim, day, engine=None, *, retry_at=None):
+    values = {'retry_at': retry_at}
+    if retry_at is None:
+        values['last_report'] = day
+    with (engine or Store.engine).begin() as conn:
+        conn.execute(update(Subscription).where(
+            Subscription.id == claim.id, Subscription.retry_at == claim.retry_at,
+        ).values(**values))
+
+
+async def send_report(bot, claim, day):
+    uid = claim.user_id
+    if not await asyncio.to_thread(_is_super_admin, uid):
+        await asyncio.to_thread(subscription, uid, 'unsubscribe')
+        return
+    try:
+        await show_dashboard(bot, uid, 'home', 'yesterday', owner=True, daily=True)
+    except TelegramRetryAfter as exc:
+        retry = utc_now() + timedelta(seconds=exc.retry_after + 1)
+        await asyncio.to_thread(finish_report, claim, day, retry_at=retry)
+    except TelegramForbiddenError:
+        await asyncio.to_thread(finish_report, claim, day, retry_at=utc_now() + timedelta(days=1))
+    else:
+        await asyncio.to_thread(finish_report, claim, day)
 
 
 async def daily_reports(bot):
@@ -36,12 +70,9 @@ async def daily_reports(bot):
         try:
             now = datetime.now(KYIV)
             if now.hour >= 9:
-                for uid in await asyncio.to_thread(claim_reports, now.date()):
+                for claim in await asyncio.to_thread(claim_reports, now.date()):
                     try:
-                        if not await asyncio.to_thread(_is_super_admin, uid):
-                            await asyncio.to_thread(subscription, uid, "unsubscribe")
-                            continue
-                        await show_dashboard(bot, uid, "home", "yesterday", owner=True, daily=True)
+                        await send_report(bot, claim, now.date())
                     except Exception as exc:
                         config.logger.warning("[reports] send: %s", type(exc).__name__)
         except Exception as exc:

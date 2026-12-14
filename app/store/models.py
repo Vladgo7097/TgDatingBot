@@ -54,6 +54,7 @@ class ReportSubscription(BaseTable):
     __tablename__ = "ReportSubscriptions"
     user_id: Mapped[int] = mapped_column(BigInteger, unique=True)
     last_report: Mapped[date | None] = mapped_column(Date)
+    retry_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
 
 
 class BotStartTable(BaseTable):
