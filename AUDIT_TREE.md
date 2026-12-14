@@ -14,6 +14,7 @@
 TgDatingBot/
 ├── app/
 │   ├── store/
+│   │   ├── reports.py — почасовая динамика в дни перевода часов в Киеве (2026-12-14)
 │   │   ├── repositories.py
 │   │   │   ├── SwipesRepository.incoming_like_candidates — fixed (2026-11-30)
 │   │   │   ├── ComplaintsRepository.claim_next          — fixed (2026-11-29)
@@ -23,6 +24,7 @@ TgDatingBot/
 │   │       └── _fetch_candidates — fixed (search_after, 2026-11-29)
 │   ├── telegram/
 │   │   ├── admin/handlers/
+│   │   │   ├── reports.py — повторная отправка ежедневного отчёта после сбоя (2026-12-14)
 │   │   │   ├── support.py  — reply не перехватывает FSM; skip-колбэк не перехватывается (2026-11-30)
 │   │   │   └── admins.py   — refund anon снимает is_anonymous (2026-11-30)
 │   │   ├── user/handlers/
