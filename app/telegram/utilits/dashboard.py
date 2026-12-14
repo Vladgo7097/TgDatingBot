@@ -16,10 +16,10 @@ PAGES = {
 
 def keyboard(page, period, owner=False, subscribed=False):
     def button(label, action, selected=False):
-        return InlineKeyboardButton(text=("✓ " if selected else "") + label, callback_data=action)
+        return InlineKeyboardButton(text=label, callback_data=action, style="primary" if selected else None)
 
     periods = [button(label, f"stats:{page}:{key}", key == period) for key, label in PERIODS.items()]
-    rows = [periods[:3], periods[3:]]
+    rows = [periods[i:i + 2] for i in range(0, len(periods), 2)]
     if page == "personal":
         rows.append([button("← Моя анкета", "user:main_menu:myprofile")])
     else:

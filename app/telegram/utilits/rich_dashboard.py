@@ -4,10 +4,10 @@ import asyncio
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
-    InputRichBlockButtons, InputRichBlockDetails, InputRichBlockDivider,
+    InputRichBlockDetails,
     InputRichBlockFooter, InputRichBlockParagraph, InputRichBlockPhoto,
     InputRichBlockSectionHeading, InputRichBlockTable, InputRichMessage,
-    RichBlockTableCell, RichMessageButton,
+    RichBlockTableCell,
 )
 
 from store import Store
@@ -143,35 +143,19 @@ def content(page, period, data, owner):
             yield InputRichBlockFooter(text="Последние 31 месяц")
 
 
-def controls(row):
-    return InputRichBlockButtons(align="center", buttons=[
-        RichMessageButton(text=button.text.removeprefix("✓ "), callback_data=button.callback_data,
-                          style="primary" if button.text.startswith("✓ ") else None)
-        for button in row
-    ])
-
-
-def build_card(page, period, data, markup, *, owner=False, daily=False):
+def build_card(page, period, data, *, owner=False, daily=False):
     title = "📊 Моя статистика" if page == "personal" else PAGES[page]
     if daily:
         title = f"📊 Итоги за {local(data['lo']):%d.%m.%Y}"
     else:
         title = f"{title} · {PERIODS[period]}"
     blocks = [InputRichBlockSectionHeading(text=title, size=2)]
-    rows = markup.inline_keyboard
-    if not daily:
-        blocks.extend(controls(row) for row in rows[:2])
     blocks.extend(content(page, period, data, owner))
     if page != "personal":
         stamp = f"Обновлено {local(data['now']):%d.%m в %H:%M} · Киев"
         if data["lo"] < data["since"]:
             stamp += f"\nСбор событий с {local(data['since']):%d.%m.%Y %H:%M}"
         blocks.append(InputRichBlockFooter(text=stamp))
-    blocks.append(InputRichBlockDivider())
-    if not daily and page != "personal":
-        sections = [controls(row) for row in rows[2:-1]]
-        blocks.append(InputRichBlockDetails(summary="Разделы статистики", blocks=sections, is_open=page == "home"))
-    blocks.append(controls(rows[-1]))
     return InputRichMessage(blocks=blocks, skip_entity_detection=True)
 
 
@@ -186,7 +170,7 @@ def prepare(page, period, owner, subscribed, daily, user_id):
         markup = keyboard(page, period, owner, subscribed)
     with Store.engine.connect() as conn:
         data = load(conn, page, period, user_id=user_id)
-    return build_card(page, period, data, markup, owner=owner, daily=daily), markup, data
+    return build_card(page, period, data, owner=owner, daily=daily), markup, data
 
 
 async def show_dashboard(bot, chat_id, page, period, *, message_id=None, owner=False,
@@ -196,13 +180,14 @@ async def show_dashboard(bot, chat_id, page, period, *, message_id=None, owner=F
     )
     if message_id is not None:
         try:
-            await bot.edit_message_text(chat_id=chat_id, message_id=message_id, rich_message=card)
+            await bot.edit_message_text(chat_id=chat_id, message_id=message_id, rich_message=card,
+                                        reply_markup=markup)
             return message_id
         except TelegramBadRequest as exc:
             if "message is not modified" in str(exc).lower():
                 return message_id
     try:
-        sent = await bot.send_rich_message(chat_id=chat_id, rich_message=card)
+        sent = await bot.send_rich_message(chat_id=chat_id, rich_message=card, reply_markup=markup)
     except TelegramBadRequest:
         # Keep all actions usable if this Bot API server rejects a rich block.
         text = await asyncio.to_thread(render, page, period, data, owner)
