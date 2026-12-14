@@ -1,12 +1,14 @@
 """Атомарная регистрация свайпов и создание мэтча."""
 
-from sqlalchemy import select
+from sqlalchemy import select, and_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from store import Store
 from store.analytics import record
-from store.models import MatchTable, SwipeTable, UsersTable
+from store.elastic.matcher import SKIP_DELAY
+from store.models import MatchTable, SwipeTable, UsersTable, ViewTable
 from telegram.utilits.metrics import track
+from utilits.dt import utc_now
 
 
 def register_swipe(
@@ -30,35 +32,43 @@ def register_swipe(
     if user_id == target_user_id or Store.block.is_blocked(user_id, target_user_id):
         return False, False, None
 
-    if impression_id and not Store.view.belongs(
-        impression_id, user_id, target_user_id
-    ):
-        return False, False, None
-
     with Store.session_scope() as session:
-        viewer_row = session.execute(
-            select(UsersTable.consent_version, UsersTable.moderation_status).where(
-                UsersTable.user_id == user_id
-            )
-        ).first()
-        if viewer_row is None:
+        # Lock the pair in the same order for simultaneous reciprocal likes.
+        pair = {u.user_id: u for u in session.scalars(
+            select(UsersTable).where(UsersTable.user_id.in_((user_id, target_user_id)))
+            .order_by(UsersTable.user_id).with_for_update()
+        )}
+        viewer = pair.get(user_id)
+        if viewer is None or viewer.age < 18:
             return False, False, None
-        viewer_consent, viewer_status = viewer_row
+        viewer_consent, viewer_status = viewer.consent_version, viewer.moderation_status
         if viewer_status == "rejected":
             return False, False, None
 
         # Старые кнопки могли прийти после удаления/отключения/изменения анкеты.
         # Проверяем target прямо в транзакции свайпа, а не только при показе карточки.
-        target = session.execute(
-            select(UsersTable).where(UsersTable.user_id == target_user_id)
-        ).scalar_one_or_none()
+        target = pair.get(target_user_id)
         if (
             not target
             or not target.is_approved
             or not target.is_enabled
+            or target.moderation_status != 'approved'
+            or target.profile_version != target_version
+            or target_consent_version not in (None, target.consent_version)
             or (target.age or 0) < 18
         ):
             return False, False, None
+
+        impression = None
+        if impression_id:
+            impression = session.scalar(select(ViewTable).where(
+                ViewTable.impression_id == impression_id, ViewTable.user_id == user_id,
+                ViewTable.target_user_id == target_user_id,
+            ))
+            if not impression or impression.target_consent_version != target.consent_version:
+                return False, False, None
+            if session.scalar(select(SwipeTable.id).where(SwipeTable.impression_id == impression_id)):
+                return False, False, None
 
         # Вставляем свайп только после всех проверок: session_scope коммитит
         # транзакцию и при раннем return, поэтому свайп к невалидной цели
@@ -71,15 +81,30 @@ def register_swipe(
                 target_version=target_version,
                 action=action,
                 impression_id=impression_id,
-                target_consent_version=target_consent_version,
+                target_consent_version=target.consent_version,
+                created_at=utc_now(),
             )
-            .on_conflict_do_nothing()
-            .returning(SwipeTable.id)
         )
-        swipe_id = session.execute(swipe_stmt).scalar_one_or_none()
+        if impression is not None:
+            # A new impression after an expired skip can receive a new reaction.
+            # Old buttons and duplicate callbacks cannot change the current choice.
+            swipe_stmt = swipe_stmt.on_conflict_do_update(
+                index_elements=[SwipeTable.user_id, SwipeTable.target_user_id, SwipeTable.target_version],
+                set_={key: swipe_stmt.excluded[key] for key in (
+                    'action', 'impression_id', 'target_consent_version', 'created_at'
+                )},
+                where=and_(SwipeTable.action == 0, SwipeTable.impression_id.is_distinct_from(impression_id),
+                           SwipeTable.created_at <= impression.created_at - SKIP_DELAY),
+            )
+        else:
+            swipe_stmt = swipe_stmt.on_conflict_do_nothing()
+        swipe_id = session.execute(swipe_stmt.returning(SwipeTable.id)).scalar_one_or_none()
         created = swipe_id is not None
-        if created:
-            record(session, "like" if action == 1 else "skip", user_id, peer_id=target_user_id)
+        if not created:
+            return False, False, None
+        record(session, "like" if action == 1 else "skip", user_id, peer_id=target_user_id)
+        if action == 0:
+            return True, False, None
 
         # Встречный лайк должен относиться к текущей версии согласия инициатора.
         # Из очереди лайков пользователь явно подтверждает даже обновлённую анкету.
@@ -98,22 +123,15 @@ def register_swipe(
             reverse_query.order_by(SwipeTable.created_at.desc())
         ).scalars().first()
 
-        if action == 1 and reverse is not None and reverse.action == 1:
+        if reverse is not None:
             first, second = sorted((user_id, target_user_id))
-            versions = dict(
-                session.execute(
-                    select(UsersTable.user_id, UsersTable.profile_version).where(
-                        UsersTable.user_id.in_((first, second))
-                    )
-                ).all()
-            )
             match_stmt = (
                 pg_insert(MatchTable)
                 .values(
                     first_user_id=first,
                     second_user_id=second,
-                    first_version=versions.get(first) or 1,
-                    second_version=versions.get(second) or 1,
+                    first_version=pair[first].profile_version,
+                    second_version=pair[second].profile_version,
                 )
                 .on_conflict_do_nothing()
                 .returning(MatchTable.id)

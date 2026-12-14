@@ -2,10 +2,11 @@
 import threading
 import time
 import uuid
+from secrets import token_urlsafe
 from typing import Type, TypeVar, Generic, Optional, List, Dict, Any
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from sqlalchemy import and_, cast, func, or_, text, String
+from sqlalchemy import and_, cast, func, or_, select, text, String
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 from sqlalchemy.engine import Engine
@@ -1297,31 +1298,34 @@ class ViewsRepository(Repository[ViewTable]):
         target_user_id: int,
         limit: int | None,
         since: datetime | None,
+        target_consent_version: int | None = None,
     ) -> str | None:
         """Атомарно резервирует показ. Возвращает impression_id или None, если квота исчерпана."""
-        impression_id = uuid.uuid4().hex
         with self.engine.begin() as conn:
-            # Сериализуем проверку квоты для одного пользователя
-            conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": user_id})
-            if limit is not None:
-                count = (
-                    conn.execute(
-                        func.count(ViewTable.id).select().where(
-                            ViewTable.user_id == user_id,
-                            ViewTable.created_at >= since,
-                        )
-                    ).scalar()
-                    or 0
+            self.lock_viewer(conn, user_id)
+            if target_consent_version is None:
+                target_consent_version = conn.scalar(
+                    select(UsersTable.consent_version).where(UsersTable.user_id == target_user_id)
                 )
-                if count >= limit:
-                    return None
-            conn.execute(
-                self.model.__table__.insert().values(
-                    user_id=user_id,
-                    target_user_id=target_user_id,
-                    impression_id=impression_id,
-                )
-            )
+            return self.reserve_locked(conn, user_id, target_user_id, limit, since, target_consent_version)
+
+    @staticmethod
+    def lock_viewer(conn, user_id):
+        conn.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': user_id})
+
+    def reserve_locked(self, conn, user_id, target_user_id, limit, since, target_consent_version):
+        if limit is not None:
+            count = conn.scalar(func.count(ViewTable.id).select().where(
+                ViewTable.user_id == user_id, ViewTable.created_at >= since,
+            ))
+            if count >= limit:
+                return None
+        # 22 ASCII characters leave room for the action, search mode and Telegram ID.
+        impression_id = token_urlsafe(16)
+        conn.execute(self.model.__table__.insert().values(
+            user_id=user_id, target_user_id=target_user_id, impression_id=impression_id,
+            target_consent_version=target_consent_version, created_at=utc_now(),
+        ))
         return impression_id
 
     def viewed_from(self, user_id: int, target_ids: list[int]) -> set[int]:

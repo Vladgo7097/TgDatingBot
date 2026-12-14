@@ -67,7 +67,7 @@ async def _send_next_like(callback: CallbackQuery) -> None:
 
         limit = None if _has_active_subscription(viewer) else FREE_VIEW_LIMIT_TOTAL
         since = None if limit is None else _utc_day_start()
-        impression_id = Store.view.reserve(viewer_id, liker.user_id, limit, since)
+        impression_id = Store.view.reserve(viewer_id, liker.user_id, limit, since, liker.consent_version)
         if impression_id is None:
             await callback.message.answer(
                 "Хочешь увидеть все анкеты и узнать, кто ставит тебе лайки?\nТогда приглашаем в нашу Премиум версию",
