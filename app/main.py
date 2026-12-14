@@ -8,6 +8,7 @@ from telegram.utilits.metrics_server import metrics_worker
 from telegram.utilits.metrics import metrics_flush_worker
 from telegram.utilits.deepseek_worker import deepseek_worker
 from store.elastic.indexer import ensure_index
+from utilits.city import refresh_legacy_centers
 
 async def shutdown(bot, tasks) -> None:
     """Гарантированная очистка при SIGTERM/SIGINT и обычном completions."""
@@ -82,10 +83,11 @@ async def main():
     deepseek = asyncio.create_task(deepseek_worker(bot.bot))
     from telegram.admin.handlers.reports import daily_reports
     reports = asyncio.create_task(daily_reports(bot.bot))
+    cities = asyncio.create_task(refresh_legacy_centers())
     try:
         await bot.start()
     finally:
-        await shutdown(bot, (worker, monitor, metrics, metrics_flush, deepseek, reports))
+        await shutdown(bot, (worker, monitor, metrics, metrics_flush, deepseek, reports, cities))
 
     logger.info("[main] END")
     

@@ -14,24 +14,34 @@ from utilits.dt import utc_now
 VIEW_DELAY = timedelta(days=7)
 SKIP_DELAY = timedelta(days=30)
 
-# Resolve each settlement once, even when the geocoder cached several aliases.
-# The first two tiers also work without coordinates. Only the explicit wide
-# search accepts an unknown distance between different settlements.
+# Legacy profiles only have a name. Resolve it only when the verified center
+# is unambiguous. Never treat a visitor's old location as a city center.
 _CANDIDATES = text('''
-    WITH cities AS (
-        SELECT DISTINCT ON (lower(name)) lower(name) AS city, lat, lon
-        FROM "Cities" ORDER BY lower(name), id
+    WITH centers AS (
+        SELECT id, lower(name) AS city, lat, lon FROM "Cities" WHERE country IS NOT NULL
+    ), aliases AS (
+        SELECT city, id FROM centers
+        UNION
+        SELECT lower(city), city_id FROM "Users" WHERE city_id IS NOT NULL
+    ), names AS (
+        SELECT city, min(id) AS id FROM aliases GROUP BY city HAVING count(*) = 1
+    ), origin AS (
+        SELECT coalesce(CAST(:city_id AS integer), (SELECT id FROM names WHERE city = lower(:city))) AS id
     ), distances AS (
-        SELECT c.city, 6371 * acos(least(1.0, greatest(-1.0,
+        SELECT c.id, 6371 * acos(least(1.0, greatest(-1.0,
             sin(radians(v.lat)) * sin(radians(c.lat)) +
             cos(radians(v.lat)) * cos(radians(c.lat)) * cos(radians(c.lon - v.lon))
         ))) AS km
-        FROM cities c JOIN cities v ON v.city = lower(:city)
+        FROM centers c CROSS JOIN origin o JOIN centers v ON v.id = o.id
     ), eligible AS (
         SELECT u.user_id, u.age, u.text, u.created_at,
-               abs(u.age - :age) AS gap, lower(u.city) = lower(:city) AS local,
-               CASE WHEN lower(u.city) = lower(:city) THEN 0 ELSE d.km END AS km
-        FROM "Users" u LEFT JOIN distances d ON d.city = lower(u.city)
+               abs(u.age - :age) AS gap,
+               CASE WHEN o.id IS NULL AND u.city_id IS NULL THEN lower(u.city) = lower(:city)
+                    ELSE coalesce(u.city_id, n.id) = o.id END AS local,
+               d.km
+        FROM "Users" u CROSS JOIN origin o
+        LEFT JOIN names n ON u.city_id IS NULL AND n.city = lower(u.city)
+        LEFT JOIN distances d ON d.id = coalesce(u.city_id, n.id)
         WHERE u.user_id <> :viewer AND u.is_enabled AND u.is_approved
           AND u.moderation_status = 'approved' AND u.age >= 18
           AND (:expanded OR u.age BETWEEN :age - 10 AND :age + 10)
@@ -94,7 +104,8 @@ def _interests(bio: str) -> set[str]:
 
 
 def _score(row, interests: set[str], now: datetime) -> float:
-    distance = max(0, 30 - row.km * 30 / 200) if row.km is not None else 0
+    km = 0 if row.local else row.km
+    distance = max(0, 30 - km * 30 / 200) if km is not None else 0
     age = max(0, 20 - 2 * row.gap)
     activity = max(0, 20 - 2 * max(0, (now - row.active).days)) if row.active else 0
     common = min(15, 3 * len(interests & _interests(row.text)))
@@ -110,7 +121,7 @@ def _select_profile(session: Session, viewer_id: int, expanded: bool) -> UsersTa
         return None
     now = utc_now()
     rows = session.execute(_CANDIDATES, dict(
-        viewer=viewer_id, city=viewer.city.strip(), age=viewer.age, sex=viewer.sex,
+        viewer=viewer_id, city=viewer.city.strip(), city_id=viewer.city_id, age=viewer.age, sex=viewer.sex,
         wanted=viewer.find_sex or ('female' if viewer.sex else 'male'),
         my_sex='male' if viewer.sex else 'female', version=viewer.consent_version,
         view_cutoff=now - VIEW_DELAY, skip_cutoff=now - SKIP_DELAY, expanded=expanded,

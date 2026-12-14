@@ -47,6 +47,17 @@ def city_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def city_confirmation(token: str, labels: list[str]) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(
+        text="✅ Да, всё верно" if len(labels) == 1 else label,
+        callback_data=f"user:city:{token}:{index}",
+    )] for index, label in enumerate(labels)]
+    rows.append([InlineKeyboardButton(
+        text="✏️ Указать другой город", callback_data=f"user:city:{token}:retry",
+    )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def find_sex_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[

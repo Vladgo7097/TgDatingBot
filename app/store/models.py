@@ -87,6 +87,7 @@ class UsersTable(BaseTable):
     age: Mapped[int] = mapped_column(Integer)
     # город
     city: Mapped[str] = mapped_column(Text)
+    city_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("Cities.id"))
     # пол
     sex: Mapped[bool] = mapped_column(Boolean)
     # кто интересен: male / female / any
@@ -135,6 +136,8 @@ class CityTable(BaseTable):
 
     name: Mapped[str] = mapped_column(Text, nullable=False)
     norm: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    country: Mapped[str | None] = mapped_column(Text)
+    region: Mapped[str | None] = mapped_column(Text)
     lat: Mapped[float] = mapped_column(Float, nullable=False)
     lon: Mapped[float] = mapped_column(Float, nullable=False)
 
