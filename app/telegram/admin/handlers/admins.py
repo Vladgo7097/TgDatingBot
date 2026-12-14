@@ -1,3 +1,4 @@
+import asyncio
 from aiogram import Router
 from aiogram.filters import Command
 from aiogram.types import Message
@@ -255,34 +256,17 @@ async def cmd_cancel_sub(message: Message):
     await message.answer("Подписка отменена." if ok else "Telegram не подтвердил отмену.")
 
 
-def build_stats_text() -> str:
-    metrics = Store.metrics.get_all()
-    lines = [
-        "📊 Наши цели:",
-        f"всего пользователей: {Store.user.count()}",
-        f"запусков /start: {int(metrics.get('bot_starts', 0))}",
-        f"ошибок доступа Telegram (403): {int(metrics.get('bot_blocked', 0))}",
-        "Примечание: 403 — это ответы Forbidden на отправку, а не число уникальных людей, заблокировавших бота.",
-        "",
-        "Метрики бота:",
-    ]
-    if not metrics:
-        lines.append("счётчиков пока нет")
-    for name, value in sorted(metrics.items()):
-        lines.append(f"{name}: {value}")
-    pending = Store.outbox.count(status="pending")
-    moderation_pending = Store.user.count(moderation_status="pending")
-    lines.append(f"outbox pending: {pending}")
-    lines.append(f"на модерации: {moderation_pending}")
-    return "\n".join(lines)
-
-
 @router.message(Command("stats"))
 async def cmd_stats(message: Message):
     if not _is_super_admin(message.from_user.id):
         await message.answer("Недостаточно прав")
         return
-    await message.answer(build_stats_text())
+    from telegram.utilits.dashboard import keyboard, screen
+    from telegram.admin.handlers.reports import subscription
+    owner = message.chat.id == message.from_user.id
+    subscribed = owner and await asyncio.to_thread(subscription, message.from_user.id)
+    text, _ = await asyncio.to_thread(screen, "home", "today", owner)
+    await message.answer(text, reply_markup=keyboard("home", "today", owner, subscribed))
 
 
 @router.message(AdminManageStates.waiting_add_contact)

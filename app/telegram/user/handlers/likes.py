@@ -2,6 +2,7 @@ from aiogram import Router, F
 from aiogram.types import CallbackQuery
 
 from store import Store
+from store.analytics import observe
 from telegram.user.keyboards.likes import likes_queue_keyboard
 from telegram.user.handlers.search import (
     _build_contact_link,
@@ -73,6 +74,7 @@ async def _send_next_like(callback: CallbackQuery) -> None:
                 reply_markup=limit_keyboard(),
             )
             track("search_paywall")
+            await observe("paywall", viewer_id, key=getattr(callback, "id", None), source="likes")
             return
 
         medias = Store.media.list(user_id=liker.user_id)
@@ -106,6 +108,7 @@ async def _send_next_like(callback: CallbackQuery) -> None:
                     file_paths=file_paths,
                 )
             track("search_shown")
+            await observe("view", viewer_id, peer_id=liker.user_id, key=impression_id, source="likes")
         except Exception as e:
             logger.warning(f"[likes] Не удалось показать анкету: {e}")
             Store.view.release(impression_id)
@@ -247,6 +250,7 @@ async def cb_match_reveal(callback: CallbackQuery):
         return
 
     me = callback.from_user.id
+    sent = 0
     for recipient_id, target_id in ((me, other_id), (other_id, me)):
         try:
             link = await _build_contact_link(callback.bot, target_id)
@@ -255,5 +259,7 @@ async def cb_match_reveal(callback: CallbackQuery):
                 f"Контакт собеседника: {link}",
                 message_effect_id=MATCH_MESSAGE_EFFECT_ID,
             )
+            sent += 1
         except Exception as e:
             logger.warning(f"[match] Не удалось отправить контакт {recipient_id}: {e}")
+    await observe("contacts" if sent == 2 else "contact_error", me, peer_id=other_id)

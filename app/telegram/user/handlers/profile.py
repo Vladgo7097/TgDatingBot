@@ -51,6 +51,7 @@ from config import DOWNLOADS_PATH, ANONYMOUS_PROFILE_PRICE, logger
 from utilits.city import resolve_city, city_from_location
 from utilits.dt import utc_now
 from store import Store
+from store.analytics import observe
 from store.models import FsmStateTable
 from sqlalchemy.orm import Session
 from telegram.utilits.send_profile import format_text, send_profile
@@ -709,26 +710,23 @@ async def cb_profile_viewers(callback: CallbackQuery):
 
 
 @router.callback_query(F.data == "user:profile_menu:stats")
+@router.callback_query(F.data.startswith("stats:personal:"))
 async def cb_profile_stats(callback: CallbackQuery):
+    from telegram.utilits.dashboard import PERIODS, keyboard, screen
+    from aiogram.exceptions import TelegramBadRequest
+    initial = callback.data == "user:profile_menu:stats"
+    period = "all" if initial else callback.data.split(":")[-1]
+    if period not in PERIODS:
+        await callback.answer("Неизвестный период")
+        return
     await callback.answer()
-    user_id = callback.from_user.id
-
-    # COUNT в БД вместо загрузки тысяч строк в память
-    my_views = Store.view.count(user_id=user_id)
-    profile_views = Store.view.count(target_user_id=user_id)
-    own_likes = Store.swipe.count(user_id=user_id, action=1)
-    incoming_likes = Store.swipe.count(target_user_id=user_id, action=1)
-    matches = Store.match.count_active_for_user(user_id)
-
-    text = "\n".join([
-        "📊 Ваша статистика:",
-        f"• Анкет просмотрено вами: {my_views}",
-        f"• Лайков поставлено: {own_likes}",
-        f"• Лайков получено: {incoming_likes}",
-        f"• Вашу анкету посмотрели: {profile_views}",
-        f"• Активных мэтчей: {matches}",
-    ])
-    await callback.message.answer(text)
+    text, _ = await asyncio.to_thread(screen, "personal", period, user_id=callback.from_user.id)
+    send = callback.message.answer if initial else callback.message.edit_text
+    try:
+        await send(text, reply_markup=keyboard("personal", period))
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
 
 
 @router.callback_query(F.data == "user:profile_menu:delete")
@@ -782,6 +780,7 @@ async def cb_profile_delete_confirm(callback: CallbackQuery, state: FSMContext):
 async def cb_createprofile(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     await state.set_state(ProfileStates.waiting_sex)
+    await observe("registration", callback.from_user.id, key=getattr(callback, "id", None))
     await edit_or_send(
         message=callback.message,
         user_id=callback.from_user.id,
@@ -1340,4 +1339,6 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
             file_id = update.video.file_id
         media_ids.append(file_id)
         await state.update_data(medias=media_ids)
+        if len(media_ids) == 1 and not data.get("edit_mode"):
+            await observe("media", update.from_user.id)
         await update.answer("Файл добавлен. Можно отправить еще или нажать «Готово».", reply_markup=media_done_keyboard())

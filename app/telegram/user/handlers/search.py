@@ -10,6 +10,7 @@ from aiogram.types import (
 )
 
 from store import Store
+from store.analytics import observe
 from store.elastic import find_next_profile
 from telegram.user.keyboards.search import limit_keyboard, search_keyboard
 from telegram.utilits.send_profile import format_text
@@ -83,6 +84,7 @@ async def _send_match_messages(
 
     user_link = await _build_contact_link(bot, user_id)
     target_link = await _build_contact_link(bot, target_user_id)
+    sent = 0
     for recipient_id, link in ((user_id, target_link), (target_user_id, user_link)):
         try:
             await send_rich_match(bot, recipient_id, link)
@@ -95,7 +97,9 @@ async def _send_match_messages(
                     message_effect_id=MATCH_MESSAGE_EFFECT_ID,
                 )
             except Exception:
-                pass
+                continue
+        sent += 1
+    await observe("contacts" if sent == 2 else "contact_error", user_id, peer_id=target_user_id)
 
 
 async def _empty_feed(callback: CallbackQuery, viewer) -> None:
@@ -150,6 +154,7 @@ async def _send_next_profile(callback: CallbackQuery):
     # Сначала проверяем, есть ли вообще анкета: лимит не должен срабатывать на пустом поиске
     candidate = find_next_profile(viewer_id)
     if not candidate:
+        await observe("empty", viewer_id, key=getattr(callback, "id", None))
         await _empty_feed(callback, viewer)
         return
 
@@ -162,6 +167,7 @@ async def _send_next_profile(callback: CallbackQuery):
             reply_markup=limit_keyboard(),
         )
         track("search_paywall")
+        await observe("paywall", viewer_id, key=getattr(callback, "id", None), source="search")
         return
 
     medias = Store.media.list(user_id=candidate.user_id)
@@ -192,6 +198,7 @@ async def _send_next_profile(callback: CallbackQuery):
                 file_paths=file_paths,
             )
         track("search_shown")
+        await observe("view", viewer_id, peer_id=candidate.user_id, key=impression_id, source="search")
     except Exception as e:
         # Если показать анкету не удалось — квота возвращается
         logger.warning(f"[search] Не удалось показать анкету: {e}")
@@ -205,6 +212,7 @@ async def cb_search(callback: CallbackQuery):
     if not user:
         await callback.message.answer("Сначала создайте анкету.")
         return
+    await observe("search", callback.from_user.id, key=getattr(callback, "id", None))
     await _send_next_profile(callback)
 
 

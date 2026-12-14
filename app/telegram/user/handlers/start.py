@@ -1,4 +1,6 @@
+import re
 from aiogram import F, Router
+from store.analytics import observe
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
@@ -24,9 +26,9 @@ from telegram.user.keyboards.main_menu import main_menu, start_continue_keyboard
 router = Router()
 
 
-def mark_first_start(user_id: int, username: str | None = None) -> bool:
+def mark_first_start(user_id: int, username: str | None = None, source=None) -> bool:
     """Count only the first /start per person, atomically with its metric."""
-    return Store.start.mark_first(user_id, username)
+    return Store.start.mark_first(user_id, username, source)
 
 OFFER_LINK = LEGAL_LINKS.get("offer", "")
 DATA_POLICY_LINK = LEGAL_LINKS.get("data_policy", "")
@@ -112,7 +114,9 @@ async def show_main_menu(callback: CallbackQuery) -> None:
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
-    mark_first_start(message.from_user.id, getattr(message.from_user, "username", None))
+    campaign = re.fullmatch(r"/start(?:@\w+)?\s+ad_([A-Za-z0-9_-]{1,60})", getattr(message, "text", "") or "")
+    mark_first_start(message.from_user.id, getattr(message.from_user, "username", None),
+                     campaign.group(1) if campaign else None)
     # /start должен прервать незавершённый сценарий, иначе состояние анкеты
     # останется активным и перехватит следующие сообщения пользователя
     await state.clear()
@@ -165,4 +169,5 @@ async def cb_start_docs(callback: CallbackQuery):
     for key, url in LEGAL_LINKS.items():
         if url:
             Store.consent.accept(callback.from_user.id, key)
+    await observe("consent", callback.from_user.id, key=callback.id)
     await show_main_menu(callback)

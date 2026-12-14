@@ -1,0 +1,148 @@
+import asyncio
+from contextlib import nullcontext
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+
+from store import Store
+from store.analytics import forget, record, touch
+from store.models import AnalyticsEvent, DailyActivity, ReportSubscription, UsersTable
+from store.repositories import PaymentsRepository
+from store.reports import bounds, load
+from telegram.admin.handlers import panel
+from telegram.admin.handlers.reports import claim_reports
+from telegram.user.handlers import likes, search
+from telegram.utilits.dashboard import chart, render
+
+
+@pytest.fixture
+def db():
+    with Store.engine.connect() as conn:
+        with conn.begin() as transaction:
+            yield conn
+            transaction.rollback()
+
+
+def test_kyiv_yesterday_has_23_hours_at_spring_transition():
+    start, stop = bounds('yesterday', datetime(2025, 3, 31, 12))
+    assert start == datetime(2025, 3, 29, 22)
+    assert stop - start == timedelta(hours=23)
+
+
+def test_funnel_requires_order_and_counts_both_people(db):
+    now = datetime(2040, 2, 2, 12)
+    def event(kind, uid, minute, peer=None):
+        db.execute(AnalyticsEvent.__table__.insert().values(
+            user_id=uid, peer_id=peer, kind=kind, created_at=now-timedelta(minutes=minute)))
+
+    for uid in [11, 12, 13]:
+        event('start', uid, 30)
+        event('consent', uid, 29)
+        event('registration', uid, 28)
+        event('registration', uid, 27)
+        event('media', uid, 26 if uid != 13 else 31)
+        event('profile', uid, 25)
+        event('view', uid, 24)
+        event('like', uid, 23)
+    event('match', 11, 22, 12)
+    event('contacts', 12, 20, 11)
+    assert tuple(load(db, 'funnel', 'today', now)['steps']) == (3,3,3,2,2,2,2,2,2)
+    assert load(db, 'dating', 'today', now)['counts']['contacts'] == 1
+    trend = load(db, 'trend', 'today', now)
+    assert sum(row[4] for row in trend['buckets']) == 1
+    assert chart(trend).startswith(b'\x89PNG')
+
+
+def test_retention_excludes_incomplete_days_and_duplicate_activity(db):
+    now = datetime(2041, 1, 9, 10)
+    for uid, days in [(11, 8), (12, 7)]:
+        db.execute(AnalyticsEvent.__table__.insert().values(
+            user_id=uid, kind='start', created_at=now-timedelta(days=days)))
+    for hour in (2, 1, 3):
+        touch(db, 11, now-timedelta(days=1, hours=hour))
+    assert load(db, 'retention', '30d', now)['retention'] == [(1,2,0), (7,1,1), (30,0,0)]
+    assert load(db, 'home', 'yesterday', now)['period_active'] == 1
+
+
+def test_forget_keeps_anonymous_totals_and_deduplicates(db):
+    uid = 9723139991
+    for _ in range(2):
+        record(db, 'view', uid, peer_id=32, key='test-analytics-duplicate', source='search')
+    record(db, 'match', 32, peer_id=uid, key='test-analytics-match')
+    touch(db, uid, datetime(2041,1,1))
+    forget(db, uid)
+    events = db.execute(select(AnalyticsEvent.user_id, AnalyticsEvent.peer_id).where(
+        AnalyticsEvent.event_key.like('%:test-analytics-%')).order_by(AnalyticsEvent.id)).all()
+    assert events == [(None,32), (32,None)]
+    assert db.scalar(select(DailyActivity.id).where(DailyActivity.user_id == uid)) is None
+
+
+@pytest.mark.parametrize('fail, expected', [(False, 'contacts'), (True, 'contact_error')])
+def test_contacts_require_two_successful_sends(monkeypatch, fail, expected):
+    callback = SimpleNamespace(data='user:match:reveal:11', from_user=SimpleNamespace(id=7),
+                               answer=AsyncMock(), message=AsyncMock(), bot=AsyncMock())
+    if fail:
+        callback.bot.send_message.side_effect = [None, RuntimeError('send failed')]
+    monkeypatch.setattr(Store.match, 'confirm_reveal', lambda *_: (True, 8))
+    monkeypatch.setattr(Store.match, 'claim_contact_send', lambda *_: True)
+    monkeypatch.setattr(likes, '_build_contact_link', AsyncMock(return_value='link'))
+    observer = AsyncMock()
+    monkeypatch.setattr(likes, 'observe', observer)
+    asyncio.run(likes.cb_match_reveal(callback))
+    observer.assert_awaited_once_with(expected, 7, peer_id=8)
+
+
+@pytest.mark.parametrize('owner, chat', [(False,7), (True,-100)])
+def test_finance_requires_private_owner_chat(monkeypatch, owner, chat):
+    monkeypatch.setattr(panel, '_is_super_admin', lambda uid: owner)
+    callback = SimpleNamespace(data='stats:money:today', from_user=SimpleNamespace(id=7),
+                               answer=AsyncMock(), message=SimpleNamespace(chat=SimpleNamespace(id=chat)))
+    asyncio.run(panel.cb_panel_stats(callback, None))
+    assert callback.answer.await_args.kwargs['show_alert'] is True
+
+
+def test_no_fabricated_history(db):
+    data = load(db, 'home', 'yesterday', datetime(2000, 1, 1))
+    assert 'нет истории' in render('home', 'yesterday', data)
+
+
+def test_direct_match_includes_text_fallback(monkeypatch):
+    monkeypatch.setattr(Store.user, 'get_by_user_id', lambda uid: SimpleNamespace(is_anonymous=False))
+    monkeypatch.setattr(search, '_build_contact_link', AsyncMock(return_value='link'))
+    monkeypatch.setattr(search, 'send_rich_match', AsyncMock(side_effect=[None, RuntimeError()]))
+    observer = AsyncMock()
+    monkeypatch.setattr(search, 'observe', observer)
+    bot = AsyncMock()
+    asyncio.run(search._send_match_messages(bot, 7, 8, 42))
+    bot.send_message.assert_awaited_once()
+    observer.assert_awaited_once_with('contacts', 7, peer_id=8)
+
+
+def test_report_claim_survives_worker_restart(db):
+    engine = SimpleNamespace(begin=lambda: nullcontext(db))
+    day = datetime(2041, 1, 1).date()
+    uid = 984222111
+    db.execute(ReportSubscription.__table__.insert().values(user_id=uid))
+    assert uid in claim_reports(day, engine)
+    assert uid not in claim_reports(day, engine)
+    assert uid in claim_reports(day + timedelta(days=1), engine)
+
+
+def test_duplicate_stars_and_refund_are_counted_once(db):
+    uid = 945111911
+    db.execute(UsersTable.__table__.insert().values(
+        user_id=uid, name='Test', city='Test', age=25, sex=True, text='',
+        expire_subscription_date=datetime(2025, 1, 1)))
+    payments = PaymentsRepository(SimpleNamespace(begin=lambda: nullcontext(db)))
+    fields = dict(user_id=uid, charge_id='test-analytics-charge', payment_type='sub',
+                  payload='', amount=120, currency='XTR', plan_id=30)
+    assert payments.register_stars(**fields)
+    assert not payments.register_stars(**fields)
+    payment_id = db.scalar(select(payments.model.id).where(payments.model.user_id == uid))
+    payments.mark_refunded(payment_id)
+    payments.mark_refunded(payment_id)
+    assert db.execute(select(AnalyticsEvent.kind, AnalyticsEvent.amount).where(
+        AnalyticsEvent.user_id == uid).order_by(AnalyticsEvent.id)).all() == [('purchase',120), ('refund',120)]

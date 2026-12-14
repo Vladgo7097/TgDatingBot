@@ -1,7 +1,8 @@
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
     BigInteger,
+    Date,
     Integer,
     Float,
     TIMESTAMP,
@@ -21,6 +22,40 @@ class BaseTable(DeclarativeBase):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=sql_text("CURRENT_TIMESTAMP"))
     
+class AnalyticsEvent(BaseTable):
+    __tablename__ = "AnalyticsEvents"
+    __table_args__ = (
+        Index("ix_event_kind_time", "kind", "created_at"),
+        Index("ix_event_user_time", "user_id", "created_at"),
+        Index("ix_event_peer", "peer_id"),
+        Index("ix_event_time", "created_at"),
+    )
+    kind: Mapped[str] = mapped_column(Text)
+    user_id: Mapped[int | None] = mapped_column(BigInteger)
+    peer_id: Mapped[int | None] = mapped_column(BigInteger)
+    event_key: Mapped[str | None] = mapped_column(Text, unique=True)
+    amount: Mapped[int] = mapped_column(Integer, default=0)
+    source: Mapped[str | None] = mapped_column(Text)
+
+
+class DailyActivity(BaseTable):
+    __tablename__ = "UserDailyActivity"
+    __table_args__ = (
+        UniqueConstraint("user_id", "day", name="uq_activity_user_day"),
+        Index("ix_activity_day", "day"),
+        Index("ix_activity_last", "last_activity"),
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger)
+    day: Mapped[date] = mapped_column(Date)
+    last_activity: Mapped[datetime] = mapped_column(TIMESTAMP)
+
+
+class ReportSubscription(BaseTable):
+    __tablename__ = "ReportSubscriptions"
+    user_id: Mapped[int] = mapped_column(BigInteger, unique=True)
+    last_report: Mapped[date | None] = mapped_column(Date)
+
+
 class BotStartTable(BaseTable):
     """One row per user who pressed /start for the first time."""
     __tablename__ = "BotStarts"

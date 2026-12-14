@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from store import Store
+from store.analytics import record
 from store.models import MatchTable, SwipeTable, UsersTable
 from telegram.utilits.metrics import track
 
@@ -75,7 +76,10 @@ def register_swipe(
             .on_conflict_do_nothing()
             .returning(SwipeTable.id)
         )
-        created = session.execute(swipe_stmt).scalar_one_or_none() is not None
+        swipe_id = session.execute(swipe_stmt).scalar_one_or_none()
+        created = swipe_id is not None
+        if created:
+            record(session, "like" if action == 1 else "skip", user_id, peer_id=target_user_id)
 
         # Встречный лайк должен относиться к текущей версии согласия инициатора.
         # Из очереди лайков пользователь явно подтверждает даже обновлённую анкету.
@@ -116,6 +120,8 @@ def register_swipe(
             )
             match_id = session.execute(match_stmt).scalar_one_or_none()
             matched = match_id is not None
+            if matched:
+                record(session, "match", first, peer_id=second)
 
     if matched:
         track("match_created")

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.engine import Engine
 
 from utilits.dt import utc_now
+from store.analytics import forget, record, touch
 
 from store.models import (
     AdminActionTable,
@@ -117,7 +118,7 @@ class BotStartsRepository(Repository[BotStartTable]):
     def __init__(self, engine: Engine):
         super().__init__(engine, BotStartTable)
 
-    def mark_first(self, user_id: int, username: str | None = None) -> bool:
+    def mark_first(self, user_id: int, username: str | None = None, source=None) -> bool:
         """Insert the unique user row and increment the metric in one transaction."""
         stmt = (
             pg_insert(BotStartTable)
@@ -130,6 +131,7 @@ class BotStartsRepository(Repository[BotStartTable]):
             if inserted_id is None:
                 return False
 
+            record(conn, "start", user_id, source=source)
             conn.execute(
                 pg_insert(MetricTable)
                 .values(name="bot_starts", value=1)
@@ -146,9 +148,12 @@ class BotStartsRepository(Repository[BotStartTable]):
                 UsersTable, UsersTable.user_id == BotStartTable.user_id
             ).filter(BotStartTable.user_id == user_id).first()
 
-    def update_username(self, user_id: int, username: str | None) -> None:
+    def record_activity(self, user_id: int, username: str | None) -> None:
         with Session(self.engine) as session:
-            session.query(BotStartTable).filter(BotStartTable.user_id == user_id).update(
+            touch(session, user_id, utc_now())
+            session.query(BotStartTable).filter(
+                BotStartTable.user_id == user_id, BotStartTable.username.is_distinct_from(username)
+            ).update(
                 {BotStartTable.username: username}, synchronize_session=False
             )
             session.commit()
@@ -382,7 +387,9 @@ class UsersRepository(Repository[UsersTable]):
             self._id_to_user_id.pop(id, None)
 
     def create(self, **fields) -> int:
-        result = super().create(**fields)
+        with self.engine.begin() as conn:
+            result = conn.execute(pg_insert(UsersTable).values(**fields).returning(UsersTable.id)).scalar_one()
+            record(conn, "profile", fields["user_id"])
         user_id = fields.get("user_id")
         if user_id is not None:
             self._id_to_user_id[result] = user_id
@@ -396,10 +403,16 @@ class UsersRepository(Repository[UsersTable]):
         return result
 
     def delete(self, id: int) -> bool:
-        user_id = self._user_id_by_id(id)
-        result = super().delete(id)
+        with self.engine.begin() as conn:
+            user_id = conn.execute(
+                UsersTable.__table__.delete().where(UsersTable.id == id).returning(UsersTable.user_id)
+            ).scalar_one_or_none()
+            if user_id is None:
+                return False
+            forget(conn, user_id)
+            record(conn, "deleted")
         self._invalidate_user(user_id, id)
-        return result
+        return True
 
     def get_by_user_ids(self, user_ids: list[int]) -> dict[int, UsersTable]:
         """Одним запросом достаёт всех кандидатов, минуя N+1."""
@@ -953,6 +966,7 @@ class MatchesRepository(Repository[MatchTable]):
             if not match:
                 return False
             match.contact_sent = True
+            record(s, "confirmed", match.first_user_id, peer_id=match.second_user_id)
             s.commit()
             return True
 
@@ -1412,10 +1426,22 @@ class PaymentsRepository(Repository[PaymentTable]):
             .returning(PaymentTable.id)
         )
         with self.engine.begin() as conn:
-            return conn.execute(stmt).scalar_one_or_none() is not None
+            payment_id = conn.execute(stmt).scalar_one_or_none()
+            if payment_id is None:
+                return False
+            if currency == "XTR":
+                record(conn, "purchase", user_id, amount=amount, source=payment_type)
+            return True
 
     def mark_refunded(self, id: int) -> None:
-        self.update(id, status=2, is_refunded=True)
+        with self.engine.begin() as conn:
+            row = conn.execute(PaymentTable.__table__.update().where(
+                PaymentTable.id == id, PaymentTable.is_refunded.is_(False), PaymentTable.status == 1,
+            ).values(status=2, is_refunded=True).returning(
+                PaymentTable.user_id, PaymentTable.amount, PaymentTable.currency,
+            )).first()
+            if row and row.currency == "XTR":
+                record(conn, "refund", row.user_id, amount=row.amount)
 
     def latest_refundable(self, user_id: int):
         payments = self.list(

@@ -1,16 +1,14 @@
 import asyncio
-from pathlib import Path
 
 from aiogram import Router, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, FSInputFile
+from aiogram.types import Message, CallbackQuery, BufferedInputFile
 from aiogram.fsm.context import FSMContext
 
-import config
-
 from telegram.admin.keyboards.main_menu import get_admin_panel
-from telegram.admin.handlers.admins import build_stats_text
+from telegram.admin.handlers.reports import subscription
+from telegram.utilits.dashboard import PAGES, PERIODS, keyboard, screen
 from telegram.admin.states.admin import AdminManageStates, AdminBroadcastStates
 from telegram.utilits.tg_safe import safe_delete, safe_send
 from config import LIST_ADMIN_USER_ID
@@ -27,8 +25,9 @@ async def _replace_screen(callback: CallbackQuery, text: str, reply_markup=None)
         await callback.message.edit_text(text, reply_markup=reply_markup)
         _last_screen[chat_id] = callback.message.message_id
         return
-    except TelegramBadRequest:
-        pass
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
     await safe_delete(callback.bot, chat_id, callback.message.message_id)
     sent = await callback.bot.send_message(
         chat_id=chat_id, text=text, reply_markup=reply_markup
@@ -78,24 +77,36 @@ async def cb_panel_main(callback: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data == "admin:panel:stats")
+@router.callback_query(F.data.startswith("stats:"))
 async def cb_panel_stats(callback: CallbackQuery, state: FSMContext):
+    uid = callback.from_user.id
+    owner = _is_super_admin(uid) and callback.message.chat.id == uid
+    page, period = "home", "today"
+    if callback.data != "admin:panel:stats":
+        parts = callback.data.split(":")
+        if len(parts) != 3 or parts[2] not in PERIODS:
+            await callback.answer("Неизвестный период")
+            return
+        page, period = parts[1:]
+    if page in ("subscribe", "unsubscribe", "money") and not owner:
+        await callback.answer("Только для супер-администратора в личном чате", show_alert=True)
+        return
+    if page not in PAGES and page not in ("subscribe", "unsubscribe"):
+        await callback.answer("Неизвестный раздел")
+        return
     await callback.answer()
+    subscribed = owner and await asyncio.to_thread(subscription, uid, page)
+    if page in ("subscribe", "unsubscribe"):
+        page = "home"
+    text, chart = await asyncio.to_thread(screen, page, period, owner)
     data = await state.get_data()
     await safe_delete(callback.bot, callback.message.chat.id, data.get("admin_stats_photo_id"))
-
-    text = build_stats_text()
-    chart = Path(config.BASE_PATH) / "scripts" / "telegram_stats.png"
-    if not chart.is_file():
-        text += "\n\nГрафик ещё не сгенерирован: python app/scripts/generate_bot_stats.py --from-db"
-    await _replace_screen(
-        callback, text, get_admin_panel(_is_super_admin(callback.from_user.id))
-    )
-
-    if chart.is_file():
+    await _replace_screen(callback, text, keyboard(page, period, owner, subscribed))
+    if chart:
         photo = await callback.bot.send_photo(
             chat_id=callback.message.chat.id,
-            photo=FSInputFile(chart),
-            caption="📊 Графики целей бота",
+            photo=BufferedInputFile(chart, filename="stats.png"),
+            caption=f"📈 {PERIODS[period]} · Киев",
         )
         await state.update_data(admin_stats_photo_id=photo.message_id)
     else:
