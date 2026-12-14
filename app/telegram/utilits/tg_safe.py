@@ -3,7 +3,7 @@
 import asyncio
 from typing import Any, Callable
 
-from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 
 import config
 
@@ -25,3 +25,16 @@ async def safe_send(method: Callable[..., Any], *args: Any, **kwargs: Any) -> An
                 raise
             config.logger.warning(f"[telegram] NetworkError: {exc}; повтор {attempt + 1}")
             await asyncio.sleep(1 + attempt)
+
+
+async def safe_delete(bot, chat_id: int, message_id: int | None) -> bool:
+    """Удалить сообщение, если оно ещё есть. Ошибки удаления не ломают сценарий."""
+    if not message_id:
+        return False
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        return True
+    except TelegramBadRequest:
+        return False
+    except TelegramNetworkError:
+        return False

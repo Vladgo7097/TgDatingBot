@@ -14,6 +14,7 @@ from telegram.commands import set_admin_commands
 from utilits.dt import utc_now
 from telegram.utilits.custom_emoji import plain_text
 from telegram.utilits.audit import log_admin_action
+from telegram.utilits.tg_safe import safe_delete
 
 router = Router()
 
@@ -286,6 +287,8 @@ async def cmd_stats(message: Message):
 
 @router.message(AdminManageStates.waiting_add_contact)
 async def st_add_admin_contact(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await safe_delete(message.bot, message.chat.id, data.get("admin_prompt_id"))
     if not _is_super_admin(message.from_user.id):
         await message.answer("Недостаточно прав")
         await state.clear()
@@ -317,6 +320,8 @@ async def st_add_admin_contact(message: Message, state: FSMContext):
 
 @router.message(AdminManageStates.waiting_remove_contact)
 async def st_remove_admin_contact(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await safe_delete(message.bot, message.chat.id, data.get("admin_prompt_id"))
     if not _is_super_admin(message.from_user.id):
         await message.answer("Недостаточно прав")
         await state.clear()

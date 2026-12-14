@@ -73,12 +73,7 @@ def _profile_sections(text: str | None) -> list[tuple[str, str]]:
     return result
 
 
-def build_profile_card(
-    user,
-    file_paths: list[str] | None,
-    notice: str | None = None,
-) -> InputRichMessage:
-    """Карточка анкеты на Rich Message (Bot API 10.1-10.3)."""
+def profile_media_blocks(file_paths: list[str] | None, *, single_photo: bool = False):
     photo_blocks: list[InputRichBlockPhoto] = []
     video_blocks: list[InputRichBlockVideo] = []
 
@@ -100,13 +95,10 @@ def build_profile_card(
             # Rich Message не поддерживает этот тип файла — уходим на старую отправку
             raise ValueError(f"unsupported profile media: {file_type}")
 
-    blocks = [InputRichBlockSectionHeading(text=_profile_header(user), size=2)]
-    if notice:
-        blocks.append(InputRichBlockParagraph(text=notice))
-    if not user.is_anonymous and user.city:
-        blocks.append(InputRichBlockParagraph(text=decode_segments(f"📍 {user.city}")))
-
-    if photo_blocks:
+    blocks = []
+    if single_photo and len(photo_blocks) == 1:
+        blocks.extend(photo_blocks)
+    elif photo_blocks:
         blocks.append(
             InputRichBlockCollage(
                 blocks=photo_blocks,
@@ -114,6 +106,21 @@ def build_profile_card(
             )
         )
     blocks.extend(video_blocks)
+    return blocks
+
+
+def build_profile_card(
+    user,
+    file_paths: list[str] | None,
+    notice: str | None = None,
+) -> InputRichMessage:
+    """Карточка анкеты на Rich Message (Bot API 10.1-10.3)."""
+    blocks = [InputRichBlockSectionHeading(text=_profile_header(user), size=2)]
+    if notice:
+        blocks.append(InputRichBlockParagraph(text=notice))
+    if not user.is_anonymous and user.city:
+        blocks.append(InputRichBlockParagraph(text=decode_segments(f"📍 {user.city}")))
+    blocks.extend(profile_media_blocks(file_paths))
     blocks.append(InputRichBlockDivider())
 
     sections = _profile_sections(user.text)
