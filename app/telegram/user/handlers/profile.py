@@ -712,21 +712,18 @@ async def cb_profile_viewers(callback: CallbackQuery):
 @router.callback_query(F.data == "user:profile_menu:stats")
 @router.callback_query(F.data.startswith("stats:personal:"))
 async def cb_profile_stats(callback: CallbackQuery):
-    from telegram.utilits.dashboard import PERIODS, keyboard, screen
-    from aiogram.exceptions import TelegramBadRequest
+    from store.reports import PERIODS
+    from telegram.utilits.rich_dashboard import show_dashboard
     initial = callback.data == "user:profile_menu:stats"
     period = "all" if initial else callback.data.split(":")[-1]
     if period not in PERIODS:
         await callback.answer("Неизвестный период")
         return
     await callback.answer()
-    text, _ = await asyncio.to_thread(screen, "personal", period, user_id=callback.from_user.id)
-    send = callback.message.answer if initial else callback.message.edit_text
-    try:
-        await send(text, reply_markup=keyboard("personal", period))
-    except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
+    await show_dashboard(
+        callback.bot, callback.message.chat.id, "personal", period, user_id=callback.from_user.id,
+        message_id=None if initial else callback.message.message_id,
+    )
 
 
 @router.callback_query(F.data == "user:profile_menu:delete")

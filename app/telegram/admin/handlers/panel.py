@@ -3,12 +3,13 @@ import asyncio
 from aiogram import Router, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, BufferedInputFile
+from aiogram.types import Message, CallbackQuery
 from aiogram.fsm.context import FSMContext
 
 from telegram.admin.keyboards.main_menu import get_admin_panel
 from telegram.admin.handlers.reports import subscription
-from telegram.utilits.dashboard import PAGES, PERIODS, keyboard, screen
+from telegram.utilits.dashboard import PAGES, PERIODS
+from telegram.utilits.rich_dashboard import show_dashboard
 from telegram.admin.states.admin import AdminManageStates, AdminBroadcastStates
 from telegram.utilits.tg_safe import safe_delete, safe_send
 from config import LIST_ADMIN_USER_ID
@@ -98,18 +99,14 @@ async def cb_panel_stats(callback: CallbackQuery, state: FSMContext):
     subscribed = owner and await asyncio.to_thread(subscription, uid, page)
     if page in ("subscribe", "unsubscribe"):
         page = "home"
-    text, chart = await asyncio.to_thread(screen, page, period, owner)
+    chat_id = callback.message.chat.id
+    _last_screen[chat_id] = await show_dashboard(
+        callback.bot, chat_id, page, period, owner=owner, subscribed=subscribed,
+        message_id=callback.message.message_id,
+    )
     data = await state.get_data()
-    await safe_delete(callback.bot, callback.message.chat.id, data.get("admin_stats_photo_id"))
-    await _replace_screen(callback, text, keyboard(page, period, owner, subscribed))
-    if chart:
-        photo = await callback.bot.send_photo(
-            chat_id=callback.message.chat.id,
-            photo=BufferedInputFile(chart, filename="stats.png"),
-            caption=f"📈 {PERIODS[period]} · Киев",
-        )
-        await state.update_data(admin_stats_photo_id=photo.message_id)
-    else:
+    if data.get("admin_stats_photo_id"):
+        await safe_delete(callback.bot, chat_id, data["admin_stats_photo_id"])
         await state.update_data(admin_stats_photo_id=None)
 
 

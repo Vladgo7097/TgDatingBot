@@ -1,7 +1,6 @@
 import asyncio
 from datetime import datetime
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert
 
@@ -10,7 +9,7 @@ from store import Store
 from store.analytics import KYIV
 from store.models import ReportSubscription as Subscription
 from telegram.admin.handlers.admins import _is_super_admin
-from telegram.utilits.dashboard import screen
+from telegram.utilits.rich_dashboard import show_dashboard
 
 
 def subscription(user_id, action=None):
@@ -42,10 +41,7 @@ async def daily_reports(bot):
                         if not await asyncio.to_thread(_is_super_admin, uid):
                             await asyncio.to_thread(subscription, uid, "unsubscribe")
                             continue
-                        text, _ = await asyncio.to_thread(screen, "home", "yesterday", True)
-                        await bot.send_message(uid, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                            InlineKeyboardButton(text="📊 Статистика", callback_data="admin:panel:stats")
-                        ]]))
+                        await show_dashboard(bot, uid, "home", "yesterday", owner=True, daily=True)
                     except Exception as exc:
                         config.logger.warning("[reports] send: %s", type(exc).__name__)
         except Exception as exc:

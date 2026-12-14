@@ -4,7 +4,7 @@ from io import BytesIO
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from store import Store
-from store.reports import PERIODS, STAGES, load, local
+from store.reports import PERIODS, STAGES, local
 
 PAGES = {
     "home": "📊 Обзор", "trend": "📈 Динамика", "audience": "👥 Аудитория",
@@ -164,10 +164,3 @@ def _draw_chart(grain, rows):
     output = BytesIO()
     image.save(output, format="PNG")
     return output.getvalue()
-
-
-def screen(page, period, owner=False, user_id=None):
-    with Store.engine.connect() as conn:
-        data = load(conn, page, period, user_id=user_id)
-    picture = chart(data) if page == "trend" and data["buckets"] else None
-    return render(page, period, data, owner), picture

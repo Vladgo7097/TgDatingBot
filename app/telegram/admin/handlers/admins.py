@@ -261,12 +261,11 @@ async def cmd_stats(message: Message):
     if not _is_super_admin(message.from_user.id):
         await message.answer("Недостаточно прав")
         return
-    from telegram.utilits.dashboard import keyboard, screen
+    from telegram.utilits.rich_dashboard import show_dashboard
     from telegram.admin.handlers.reports import subscription
     owner = message.chat.id == message.from_user.id
     subscribed = owner and await asyncio.to_thread(subscription, message.from_user.id)
-    text, _ = await asyncio.to_thread(screen, "home", "today", owner)
-    await message.answer(text, reply_markup=keyboard("home", "today", owner, subscribed))
+    await show_dashboard(message.bot, message.chat.id, "home", "today", owner=owner, subscribed=subscribed)
 
 
 @router.message(AdminManageStates.waiting_add_contact)
