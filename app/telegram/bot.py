@@ -1,5 +1,8 @@
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramForbiddenError
+from aiogram.filters import ExceptionTypeFilter
+from aiogram.types import ChatMemberUpdated, ErrorEvent, Update
+from store.analytics import observe
 
 from config import BOT_TOKEN
 from telegram.storage import PostgresStorage
@@ -11,11 +14,20 @@ from telegram.middlewares.rate_limit import RateLimitMiddleware
 from telegram.utilits.metrics import track
 
 
-async def on_forbidden(update, error) -> bool:
-    """Bot was blocked by a user — count it for the goals dashboard."""
-    if isinstance(error, TelegramForbiddenError):
+async def on_forbidden(event: ErrorEvent) -> bool:
+    """Forbidden responses are distinct from private chat membership changes."""
+    if isinstance(event.exception, TelegramForbiddenError):
         track("bot_blocked", flush=True)
     return True
+
+
+async def membership(event: ChatMemberUpdated, event_update: Update):
+    if event.chat.type != "private":
+        return
+    before = event.old_chat_member.status == "kicked"
+    after = event.new_chat_member.status == "kicked"
+    if before != after:
+        await observe("blocked" if after else "unblocked", None, key=event_update.update_id)
 
 
 class DatingBot():
@@ -26,7 +38,8 @@ class DatingBot():
         self.dp.message.middleware(UserActionLoggingMiddleware())
         self.dp.callback_query.middleware(RateLimitMiddleware())
         self.dp.callback_query.middleware(UserActionLoggingMiddleware())
-        self.dp.errors.register(on_forbidden)
+        self.dp.errors.register(on_forbidden, ExceptionTypeFilter(TelegramForbiddenError))
+        self.dp.my_chat_member.register(membership)
 
         # Регистрируем пользовательские хендлеры
         user_router = setup_user_handlers()

@@ -5,8 +5,14 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency: tgdating-production
+
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
     services:
@@ -29,6 +35,7 @@ jobs:
       BOT_TOKEN: 000000:TEST_TOKEN_ONLY
       DEEPSEEK_ENABLED: "false"
       BASE_PATH: ./app/
+      RUN_DB_TESTS: "1"
 
     steps:
       - name: Checkout
@@ -65,16 +72,19 @@ jobs:
 
       - name: Pull and restart bot on server
         run: |
-          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o ConnectTimeout=30 root@77.90.2.105 '
-            echo "=== REMOTE STATE ==="
-            uptime
-            docker ps --format "{{.Names}} {{.Status}}"
-            echo "=== APP LOGS ==="
-            docker logs app --tail 50 2>&1
-            echo "=== APP ENV ==="
-            docker exec app sh -c "echo ENABLED=$DEEPSEEK_ENABLED PROXY=$DEEPSEEK_PROXY DISPLAY=$DISPLAY; which xdpyinfo; which python"
-            echo "=== COMPLAINTS ==="
-            docker exec tgdatingbot-postgres-1 psql -U tgdating -d tgdating -c "SELECT id,ai_status,ai_verdict,left(ai_reason,200) FROM \"Complaints\" ORDER BY id DESC LIMIT 3;"
-            echo "=== DEPLOY ==="
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o ConnectTimeout=30 root@77.90.2.105 "bash -se -- $GITHUB_SHA" <<'REMOTE'
+            cd /opt/TgDatingBot
+            docker compose config --quiet
+            test -s app/config.json
             /usr/local/bin/deploy-tgdating.sh
-          ' 2>&1
+            test "$(git rev-parse HEAD)" = "$1"
+            for attempt in {1..30}; do
+              if docker exec app python -c 'from urllib.request import urlopen; assert b"bot_fsm_states " in urlopen("http://127.0.0.1:9091/metrics", timeout=3).read()' 2>/dev/null; then
+                echo "Bot ready at $1"
+                exit 0
+              fi
+              sleep 3
+            done
+            echo '::error::Bot readiness check failed'
+            exit 1
+          REMOTE

@@ -80,10 +80,12 @@ async def main():
     metrics = asyncio.create_task(metrics_worker())
     metrics_flush = asyncio.create_task(metrics_flush_worker())
     deepseek = asyncio.create_task(deepseek_worker(bot.bot))
+    from telegram.admin.handlers.reports import daily_reports
+    reports = asyncio.create_task(daily_reports(bot.bot))
     try:
         await bot.start()
     finally:
-        await shutdown(bot, (worker, monitor, metrics, metrics_flush, deepseek))
+        await shutdown(bot, (worker, monitor, metrics, metrics_flush, deepseek, reports))
 
     logger.info("[main] END")
     

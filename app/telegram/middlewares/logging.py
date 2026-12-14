@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message
 
@@ -15,9 +16,9 @@ class UserActionLoggingMiddleware(BaseMiddleware):
         user_id = getattr(from_user, "id", None)
         if user_id is not None:
             try:
-                Store.start.update_username(user_id, getattr(from_user, "username", None))
+                await asyncio.to_thread(Store.start.record_activity, user_id, getattr(from_user, "username", None))
             except Exception:
-                config.logger.exception("Не удалось обновить username участника")
+                config.logger.exception("Не удалось записать активность участника")
 
         if isinstance(event, Message):
             event_type = "message"

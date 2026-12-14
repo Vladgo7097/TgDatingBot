@@ -33,6 +33,7 @@ jobs:
       BOT_TOKEN: 000000:TEST_TOKEN_ONLY
       DEEPSEEK_ENABLED: "false"
       BASE_PATH: ./app/
+      RUN_DB_TESTS: "1"
 
     steps:
       - name: Checkout

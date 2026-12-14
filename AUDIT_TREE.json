@@ -1,8 +1,30 @@
 {
   "version": 1,
   "description": "Реестр мест, где ошибка была найдена и исправлена. Статус fixed означает: повторно исправлять/сообщать не нужно, пока fingerprint совпадает с кодом.",
-  "updated_at": "2026-11-30",
+  "updated_at": "2026-12-14",
   "nodes": [
+    {
+      "id": "store.reports.kyiv_hourly_trend",
+      "status": "fixed",
+      "path": "app/store/reports.py",
+      "symbol": "load",
+      "fingerprint": "zone='UTC' if grain == 'hour' else 'Europe/Kyiv'",
+      "problem": "Почасовой график всегда показывал 24 часа за полные сутки перевода часов.",
+      "fix": "Бот группирует часы по UTC и подписывает их по Киеву с указанием смещения при смене времени.",
+      "verified_at": "2026-12-14",
+      "tests": ["tests/test_analytics.py"]
+    },
+    {
+      "id": "telegram.admin.reports.delivery_retry",
+      "status": "fixed",
+      "path": "app/telegram/admin/handlers/reports.py",
+      "symbol": "send_report",
+      "fingerprint": "else: await asyncio.to_thread(finish_report, claim, day)",
+      "problem": "Планировщик отмечал отчёт отправленным до ответа Telegram.",
+      "fix": "Планировщик резервирует отправку на пять минут и сохраняет дату доставки после успеха.",
+      "verified_at": "2026-12-14",
+      "tests": ["tests/test_analytics.py"]
+    },
     {
       "id": "telegram.admin.support.ban_skip_overlap",
       "status": "fixed",
