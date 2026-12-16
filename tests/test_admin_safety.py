@@ -1,3 +1,4 @@
+import asyncio
 import time
 
 from store import Store
@@ -66,7 +67,7 @@ def test_complaint_reply_lookup_is_admin_scoped():
 
 def test_audit_log_records_action():
     try:
-        log_admin_action(ADMIN1, "test_action", TARGET, "detail=1")
+        asyncio.run(log_admin_action(ADMIN1, "test_action", TARGET, "detail=1"))
         rows = Store.admin_action.list(actor_id=ADMIN1, action="test_action")
         assert len(rows) == 1
         assert rows[0].target_id == TARGET

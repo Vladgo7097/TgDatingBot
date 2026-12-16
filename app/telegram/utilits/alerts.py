@@ -9,6 +9,7 @@ import config
 from config import LIST_ADMIN_USER_ID
 from store import Store
 from telegram.utilits.tg_safe import safe_send
+from telegram.utilits.audit import run_sync
 
 
 async def notify_admins(
@@ -19,7 +20,8 @@ async def notify_admins(
         if isinstance(LIST_ADMIN_USER_ID, list)
         else [LIST_ADMIN_USER_ID]
     )
-    ids.extend(admin.user_id for admin in Store.admin.list(limit=10000))
+    admins = await run_sync(Store.admin.list, limit=10000)
+    ids.extend(admin.user_id for admin in admins)
     admin_ids = dict.fromkeys(int(value) for value in ids)
     results = await asyncio.gather(
         *(

@@ -16,6 +16,7 @@ from store import Store
 from telegram.utilits.alerts import notify_admins
 from telegram.utilits.log_limiter import warn_limited
 from telegram.admin.keyboards.complaints import ai_review_keyboard
+from telegram.utilits.audit import run_sync
 
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -39,21 +40,19 @@ def build_prompt(complaint_text: str, profile_text: str) -> str:
 
 
 def parse_verdict(response: str) -> tuple[str, str]:
-    """Достать verdict/reason из ответа DeepSeek: JSON в блоке, JSON в тексте или ключевые слова."""
-    data = response or ""
-    for match in re.finditer(r"\{[^{}]{0,4000}\}", data, flags=re.DOTALL):
-        try:
-            obj = json.loads(match.group(0))
-        except (ValueError, TypeError):
-            continue
-        verdict = str(obj.get("verdict") or "").lower()
-        if verdict in ("violation", "allowed", "unclear"):
-            return verdict, str(obj.get("reason") or "")[:2000]
-    lowered = data.lower()
-    if "violation" in lowered:
-        return "violation", "DeepSeek указал нарушение"
-    if "allowed" in lowered:
-        return "allowed", "DeepSeek не нашёл нарушений"
+    """Accept one JSON object from an assistant message, never prompt keywords."""
+    data = (response or "").strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", data, flags=re.DOTALL)
+    if fenced:
+        data = fenced.group(1)
+    try:
+        obj = json.loads(data)
+    except (ValueError, TypeError):
+        obj = None
+    if isinstance(obj, dict):
+        verdict, reason = obj.get("verdict"), obj.get("reason")
+        if verdict in ("violation", "allowed", "unclear") and isinstance(reason, str):
+            return verdict, reason[:2000]
     return "unclear", "Не удалось разобрать ответ DeepSeek"
 
 
@@ -80,8 +79,8 @@ async def review_with_browser(prompt: str) -> str:
             proxy={"server": _DEEPSEEK_PROXY} if _DEEPSEEK_PROXY else None,
             timeout=config.DEEPSEEK_TIMEOUT_SEC * 1000,
         )
-        page = context.pages[0] if context.pages else await context.new_page()
         try:
+            page = context.pages[0] if context.pages else await context.new_page()
             await page.goto(
                 config.DEEPSEEK_URL,
                 wait_until="domcontentloaded",
@@ -97,24 +96,47 @@ async def review_with_browser(prompt: str) -> str:
                     f"DeepSeek поле ввода недоступно (url={page.url}): {exc}"
                 ) from exc
             await box.fill(prompt)
+            # Only newly generated assistant content is eligible. Never read
+            # body: it contains the user prompt and its verdict instruction.
+            selector = os.environ.get(
+                "DEEPSEEK_ASSISTANT_SELECTOR",
+                '[data-message-author-role="assistant"], .ds-markdown',
+            )
+            responses = page.locator(selector)
+            previous = await responses.count()
             await box.press("Enter")
-            await page.wait_for_timeout(12000)
-            return await page.locator("body").inner_text()
+            deadline = asyncio.get_running_loop().time() + config.DEEPSEEK_TIMEOUT_SEC
+            stable = None
+            stable_since = 0.0
+            while asyncio.get_running_loop().time() < deadline:
+                if await responses.count() > previous:
+                    answer = (await responses.last.inner_text()).strip()
+                    verdict, reason = parse_verdict(answer)
+                    if reason != "Не удалось разобрать ответ DeepSeek":
+                        now = asyncio.get_running_loop().time()
+                        if answer != stable:
+                            stable, stable_since = answer, now
+                        elif now - stable_since >= 2:
+                            return answer
+                await asyncio.sleep(0.25)
+            raise TimeoutError("DeepSeek не вернул завершённый JSON ответ assistant")
         finally:
             await context.close()
 
 
 async def _process_one(complaint, bot) -> None:
-    if not Store.complaint.mark_ai_processing(complaint.id):
+    if not await run_sync(Store.complaint.mark_ai_processing, complaint.id):
         return
-    target = Store.user.get_by_user_id(complaint.target_user_id) if complaint.target_user_id else None
+    target = await run_sync(Store.user.get_by_user_id, complaint.target_user_id) if complaint.target_user_id else None
     prompt = build_prompt(
         f"Жалоба #{complaint.id} на пользователя {complaint.target_user_id}:\n{complaint.ai_input or 'без текста'}",
         (target.text if target else "") or "",
     )
     response = await review_with_browser(prompt)
-    verdict, reason = parse_verdict(response.rsplit(prompt[:80], 1)[-1] if prompt[:80] in response else response)
-    Store.complaint.save_ai_result(complaint.id, verdict, reason)
+    verdict, reason = parse_verdict(response)
+    if reason == "Не удалось разобрать ответ DeepSeek":
+        raise ValueError("DeepSeek assistant response is not valid verdict JSON")
+    await run_sync(Store.complaint.save_ai_result, complaint.id, verdict, reason)
     text = (
         f"🤖 ИИ-проверка жалобы #{complaint.id}\n"
         f"Вердикт: {verdict}\n{reason}\n\n"
@@ -130,12 +152,12 @@ async def deepseek_worker(bot) -> None:
         return
     while True:
         try:
-            rows = await asyncio.to_thread(Store.complaint.list_ai_pending, 5)
+            rows = await run_sync(Store.complaint.list_ai_pending, 5)
             for complaint in rows:
                 try:
                     await _process_one(complaint, bot)
                 except Exception as exc:
-                    await asyncio.to_thread(
+                    await run_sync(
                         Store.complaint.fail_ai,
                         complaint.id,
                         str(exc),
@@ -143,7 +165,7 @@ async def deepseek_worker(bot) -> None:
                     )
                     warn_limited(
                         config.logger,
-                        f"deepseek:{complaint.id}",
+                        "deepseek:complaint",
                         f"[deepseek] Ошибка проверки жалобы {complaint.id}: {exc}",
                     )
         except Exception as exc:

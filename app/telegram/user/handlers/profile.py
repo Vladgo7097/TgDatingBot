@@ -1,5 +1,4 @@
 import asyncio
-import json
 import os
 import uuid
 from dataclasses import asdict
@@ -54,13 +53,14 @@ from utilits.city import Settlement, resolve_city, city_from_location
 from utilits.dt import utc_now
 from store import Store
 from store.analytics import observe
-from store.models import FsmStateTable
-from sqlalchemy.orm import Session
 from telegram.utilits.send_profile import format_text, send_profile
 from telegram.utilits.es_sync import enqueue_sync
 from telegram.utilits.custom_emoji import encode_text, plain_text
 from telegram.utilits.edit_or_send import edit_or_send
-from telegram.utilits.rich_profile import send_rich_profile
+from telegram.utilits.rich_profile import send_rich_profile, _profile_sections
+from telegram.utilits.profile_persistence import (
+    AnonymousAccessRequired, save_profile, delete_profile,
+)
 
 router = Router()
 
@@ -126,11 +126,91 @@ async def _download_media(bot, user_id: int, file_id: str) -> str:
         await bot.download(file, destination=file_path)
         if os.path.getsize(file_path) > MAX_MEDIA_BYTES:
             raise ValueError("Файл слишком большой")
-    except Exception:
+    except BaseException:
         if os.path.exists(file_path):
-            os.remove(file_path)
+            _remove_media_files([file_path])
         raise
     return file_path
+
+
+def _remove_media_files(paths: list[str]) -> None:
+    for path in paths:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("Could not remove profile media file %s", path)
+
+
+async def _step_keyboard(state: FSMContext, keyboard):
+    """Bind every profile callback to this particular rendering of the step."""
+    if not isinstance(keyboard, InlineKeyboardMarkup):
+        return keyboard
+    token = uuid.uuid4().hex[:12]
+    await state.update_data(step_token=token, step_state=await state.get_state())
+    return keyboard.model_copy(update={"inline_keyboard": [
+        [button.model_copy(update={"callback_data": f"{button.callback_data}:{token}"})
+         if button.callback_data and button.callback_data.startswith("user:createprofile:")
+         else button for button in row]
+        for row in keyboard.inline_keyboard
+    ]})
+
+
+def _step_callback(callback_data: str, current_state: str | None, data: dict) -> str | None:
+    allowed = {
+        ProfileStates.waiting_sex.state: {"sex:male", "sex:female"},
+        ProfileStates.waiting_find_sex.state: {"find_sex:male", "find_sex:female", "find_sex:any"},
+        ProfileStates.waiting_family.state: {
+            "family:married", "family:nevermarried", "family:never_married",
+            "family:havechildren", "family:havenochildren",
+        },
+        ProfileStates.waiting_publish.state: {"publish:open", "publish:anonymous", "publish:back"},
+        ProfileStates.waiting_anon_terms.state: {"anon_accept", "anon_cancel"},
+        ProfileStates.waiting_photo.state: {"media:done"},
+    }
+    action, _, token = (callback_data or "").rpartition(":")
+    if (
+        not data.get("step_token") or token != data["step_token"]
+        or data.get("step_state") != current_state
+        or action.removeprefix("user:createprofile:") not in allowed.get(current_state, set())
+        or not action.startswith("user:createprofile:")
+    ):
+        return None
+    return action
+
+
+async def _operation_current(state: FSMContext, token: str) -> bool:
+    return (
+        await state.get_state() == ProfileStates.waiting_photo.state
+        and (await state.get_data()).get("media_operation") == token
+    )
+
+
+async def _prepare_profile_media(
+    bot, state: FSMContext, user_id: int, media_ids: list[str], *, expected_step: str | None,
+):
+    if (
+        await state.get_state() != ProfileStates.waiting_photo.state
+        or (await state.get_data()).get("step_token") != expected_step
+    ):
+        return None
+    token = uuid.uuid4().hex
+    await state.update_data(media_operation=token)
+    paths: list[str] = []
+    try:
+        for file_id in media_ids:
+            paths.append(await _download_media(bot, user_id, file_id))
+            if not await _operation_current(state, token):
+                _remove_media_files(paths)
+                return None
+        if not await _operation_current(state, token):
+            _remove_media_files(paths)
+            return None
+        return token, paths
+    except BaseException:
+        _remove_media_files(paths)
+        raise
 
 
 CITY_PROMPT = (
@@ -228,60 +308,24 @@ def _build_profile_text(about: str, activity: str, partner: str, family: str) ->
 
 def _parse_profile_text(text: str | None) -> dict[str, str]:
     result = {key: "" for key in PROFILE_TEXT_LABELS}
-    if not text:
-        return result
-    parts = [part.strip() for part in text.split("\n\n") if part.strip()]
-    legacy_partner = "Какого партнера хочеться встретить"
-    for part in parts:
-        for key, prefix in PROFILE_TEXT_LABELS.items():
-            matched = part.startswith(prefix) or (
-                key == "partner" and part.startswith(legacy_partner)
-            )
-            if matched:
-                _, _, value = part.partition(":")
-                result[key] = value.strip()
-                break
+    keys = {title: key for key, title in PROFILE_TEXT_LABELS.items()}
+    for title, value in _profile_sections(text):
+        if title in keys:
+            result[keys[title]] = value
     return result
 
 
-def _next_profile_version(user) -> int:
-    return (user.profile_version or 1) + 1
-
-
-def _update_media_version(user_id: int, profile_version: int) -> None:
-    for media in Store.media.list(user_id=user_id):
-        Store.media.update(media.id, profile_version=profile_version)
-
-
 def _update_profile(user_id: int, *, update_media: bool = True, **fields):
-    user = Store.user.get_by_user_id(user_id)
-    if not user:
-        return None
-    new_version = _next_profile_version(user)
-    significant = not update_media or any(
-        key in fields and fields[key] != getattr(user, key) for key in ('age', 'sex', 'city', 'city_id', 'text')
-    )
     # Правка анкеты не должна снимать бан: заблокированный иначе становился
     # одобренным и снова проходил проверки в поиске/свайпах.
-    banned = user.moderation_status == "rejected"
-    Store.user.update(
-        user.id,
-        profile_version=new_version,
-        consent_version=(user.consent_version or 1) + int(significant),
-        is_approved=not banned,
-        moderation_status="rejected" if banned else "approved",
-        **fields,
+    updated, _ = save_profile(
+        user_id, fields, require_existing=True, update_media=update_media,
     )
-    updated = Store.user.get_by_user_id(user_id)
-    if updated and update_media:
-        _update_media_version(user_id, updated.profile_version)
     return updated
 
 
 async def _finalize_profile_edit(update: Message, state: FSMContext, user_id: int, updated) -> None:
     await state.clear()
-    if updated:
-        enqueue_sync(updated.user_id, "index")
     await _send_my_profile(update, user_id)
     await update.bot.send_message(
         chat_id=user_id,
@@ -304,6 +348,7 @@ async def _start_edit_flow(
     if extra_data:
         data.update(extra_data)
     await state.update_data(**data)
+    reply_markup = await _step_keyboard(state, reply_markup)
     if field == 'city':
         # Telegram only accepts a location request on a new reply keyboard.
         await callback.message.answer(prompt, reply_markup=reply_markup)
@@ -315,8 +360,28 @@ async def _start_edit_flow(
         reply_markup=reply_markup,
     )
 
-async def _finalize_profile(update: Message, state: FSMContext, user_id: int):
+async def _request_anon_access(update: Message, state: FSMContext) -> None:
+    # Retain answers and Telegram file IDs so another purchase can resume the form.
+    await state.update_data(anonymous_verification=False, media_operation=None)
+    await state.set_state(ProfileStates.waiting_anon_terms)
+    await update.answer(
+        "Доступ к анонимной публикации больше не действует. "
+        "Ответы сохранены. Подтвердите условия для повторной оплаты "
+        "или выберите обычную анкету.\n\n" + ANON_TERMS_TEXT,
+        parse_mode="HTML",
+        reply_markup=await _step_keyboard(state, anon_terms_keyboard()),
+    )
+
+
+async def _finalize_profile(
+    update: Message, state: FSMContext, user_id: int, *, expected_step: str | None = None,
+):
     data = await state.get_data()
+    if (
+        await state.get_state() != ProfileStates.waiting_photo.state
+        or (expected_step is not None and data.get("step_token") != expected_step)
+    ):
+        return
 
     name = data.get("name")
     age = _parse_age(str(data.get("age", "")).strip())
@@ -335,94 +400,40 @@ async def _finalize_profile(update: Message, state: FSMContext, user_id: int):
         await state.set_state(ProfileStates.waiting_age)
         return
 
-    # Сначала скачиваем и проверяем ВСЕ файлы: при ошибке анкета не должна создаваться
-    downloaded_paths: list[str] = []
-    for file_id in data.get("medias", []):
-        try:
-            downloaded_paths.append(await _download_media(update.bot, user_id, file_id))
-        except ValueError as exc:
-            await update.answer(f"Не удалось загрузить файл: {exc}")
-            for path in downloaded_paths:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+    try:
+        prepared = await _prepare_profile_media(
+            update.bot, state, user_id, data.get("medias", []),
+            expected_step=data.get("step_token"),
+        )
+    except Exception as exc:
+        await update.answer(f"Не удалось загрузить файл: {exc}")
+        return
+    if prepared is None:
+        return
+    token, downloaded_paths = prepared
+    committed = False
+    access_required = False
+    try:
+        if not await _operation_current(state, token):
             return
-
-    existing = Store.user.get_by_user_id(user_id)
-    is_anonymous = bool(data.get("is_anonymous"))
-
-    # Существенные изменения требуют повторного согласия; обычные правки — нет
-    significant = False
-    if existing:
-        significant = (
-            existing.age != age
-            or existing.sex != sex
-            or existing.city != city
-            or existing.city_id != city_id
-            or existing.text != text
-            or bool(data.get("medias"))
-        )
-
-    if existing:
-        # «Заполнить заново» у заблокированного не должно возвращать ему доступ
-        banned = existing.moderation_status == "rejected"
-        Store.user.update(
-            existing.id,
-            name=name,
-            age=age,
-            city=city,
-            city_id=city_id,
-            sex=sex,
-            find_sex=data.get("find_sex") or ("female" if sex else "male"),
-            text=text,
-            is_anonymous=is_anonymous,
-            is_approved=not banned,
-            moderation_status="rejected" if banned else "approved",
-            is_enabled=not banned,
-            profile_version=(existing.profile_version or 1) + 1,
-            consent_version=(existing.consent_version or 1) + (1 if significant else 0),
-        )
-        updated = Store.user.get_by_user_id(user_id)
-    else:
-        Store.user.create(
-            user_id=user_id,
-            name=name,
-            age=age,
-            city=city,
-            city_id=city_id,
-            sex=sex,
-            find_sex=data.get("find_sex") or ("female" if sex else "male"),
-            text=text,
-            is_anonymous=is_anonymous,
-            is_approved=True,
-            moderation_status="approved",
-            is_enabled=True,
-            profile_version=1,
-            consent_version=1,
-            expire_subscription_date=utc_now(),
-        )
-        updated = Store.user.get_by_user_id(user_id)
-
-    for media_path in downloaded_paths:
-        Store.media.create(
-            user_id=user_id,
-            path=media_path,
-            profile_version=updated.profile_version,
-        )
-    
-    if updated.profile_version > 1:
-        for old_file in Store.media.list(user_id=user_id, profile_version=updated.profile_version - 1):
-            try:
-                os.remove(old_file.path)
-            except OSError:
-                pass
-            Store.media.delete(old_file.id)
-
-    if updated:
-        enqueue_sync(updated.user_id, "index")
-
-
+        updated, old_paths = save_profile(user_id, {
+            "name": name, "age": age, "city": city, "city_id": city_id,
+            "sex": sex, "find_sex": data.get("find_sex") or ("female" if sex else "male"),
+            "text": text, "is_anonymous": bool(data.get("is_anonymous")),
+        }, media_paths=downloaded_paths, publish=True)
+        committed = True
+    except AnonymousAccessRequired:
+        access_required = True
+    finally:
+        if not committed:
+            _remove_media_files(downloaded_paths)
+    if access_required:
+        if await _operation_current(state, token):
+            await _request_anon_access(update, state)
+        return
+    _remove_media_files(old_paths)
+    if not await _operation_current(state, token):
+        return
     await state.clear()
     await send_profile(update.bot, user_id, reply_markup=main_menu(True, True))
     await update.bot.send_message(
@@ -584,7 +595,7 @@ async def cb_profile_edit_menu(callback: CallbackQuery, state: FSMContext):
             photo=FSInputFile("./assets/is_anon.PNG"),
             caption=ANON_TERMS_TEXT,
             parse_mode="HTML",
-            reply_markup=anon_terms_keyboard(),
+            reply_markup=await _step_keyboard(state, anon_terms_keyboard()),
         )
         return
     if action == "find_sex":
@@ -662,73 +673,8 @@ async def cb_profile_disable(callback: CallbackQuery):
 
     
 def delete_user_data(user_id: int) -> None:
-    """Полностью удалить анкету пользователя: медиа, свайпы, жалобы, платежи, ES."""
-    user = Store.user.get_by_user_id(user_id)
-    if not user:
-        return
-
-    for media in Store.media.list(user_id=user_id, limit=10000):
-        try:
-            os.remove(media.path)
-        except OSError:
-            pass
-        Store.media.delete(media.id)
-
-    swipe_ids = {
-        item.id for item in Store.swipe.list(user_id=user_id, limit=10000)
-    } | {
-        item.id for item in Store.swipe.list(target_user_id=user_id, limit=10000)
-    }
-    for item_id in swipe_ids:
-        Store.swipe.delete(item_id)
-
-    for match_item in Store.match.list_for_user(user_id, limit=10000):
-        Store.match.delete(match_item.id)
-
-    # Блокировки живут отдельно от анкеты (PersistentBlocks) и не снимаются,
-    # иначе заблокированный мог бы просто пересоздать анкету
-    Store.block.delete_active_for_user(user_id)
-
-    view_ids = {
-        item.id for item in Store.view.list(user_id=user_id, limit=10000)
-    } | {
-        item.id for item in Store.view.list(target_user_id=user_id, limit=10000)
-    }
-    for item_id in view_ids:
-        Store.view.delete(item_id)
-
-    complaint_ids = {
-        item.id for item in Store.complaint.list(user_id=user_id, limit=10000)
-    } | {
-        item.id for item in Store.complaint.list(target_user_id=user_id, limit=10000)
-    }
-    for item_id in complaint_ids:
-        Store.complaint.delete(item_id)
-
-    for payment in Store.payment.list(user_id=user_id, limit=10000):
-        Store.payment.delete(payment.id)
-
-    for admin in Store.admin.list(user_id=user_id, limit=10000):
-        Store.admin.delete(admin.id)
-
-    # FSM-состояния привязаны к user_id внутри JSON-ключа. LIKE по подстроке
-    # задевал чужие ключи (ID-подстроки), поэтому сверяем точное значение поля.
-    with Session(Store.engine) as session:
-        rows = session.query(FsmStateTable).filter(
-            FsmStateTable.storage_key.like(f"%{user_id}%")
-        ).all()
-        for row in rows:
-            try:
-                parts = json.loads(row.storage_key)
-            except (TypeError, ValueError):
-                continue
-            if len(parts) > 2 and parts[2] == user_id:
-                session.delete(row)
-        session.commit()
-
-    Store.anon_access.revoke(user_id)
-    Store.user.delete(user.id)
-    enqueue_sync(user_id, "delete")
+    """Delete SQL atomically, then remove files; financial history survives."""
+    _remove_media_files(delete_profile(user_id))
 
 
 @router.message(Command("unblock"))
@@ -826,18 +772,36 @@ async def cb_profile_delete_confirm(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     user_id = callback.from_user.id
     deleted_user = Store.user.get_by_user_id(user_id)
+    active_charges = getattr(Store.payment, "active_subscription_charge_ids", None)
+    charge_ids = list(await asyncio.to_thread(active_charges, user_id)) if active_charges else []
     if (
+        active_charges is None
+        and not charge_ids
+        and
         deleted_user
-        and deleted_user.last_star_payment_type in ("sub", "sub_auto")
+        and deleted_user.last_star_payment_type == "sub_auto"
         and deleted_user.last_star_charge_id
     ):
+        charge_ids.append(deleted_user.last_star_charge_id)
+    for charge_id in dict.fromkeys(charge_ids):
         try:
-            await callback.bot.edit_user_star_subscription(
-                user_id, deleted_user.last_star_charge_id, True
+            cancelled = await callback.bot.edit_user_star_subscription(
+                user_id, charge_id, True
             )
+            if not cancelled:
+                await callback.message.answer(
+                    "Telegram не подтвердил отмену автопродления. Анкета сохранена; попробуйте ещё раз."
+                )
+                return
+            mark_cancelled = getattr(Store.payment, "mark_subscription_cancelled", None)
+            if mark_cancelled:
+                await asyncio.to_thread(mark_cancelled, user_id, charge_id)
         except Exception:
-            pass
-    delete_user_data(user_id)
+            await callback.message.answer(
+                "Не удалось отменить автопродление. Анкета сохранена; попробуйте удалить её ещё раз."
+            )
+            return
+    await asyncio.to_thread(delete_user_data, user_id)
     await state.clear()
 
     try:
@@ -854,13 +818,14 @@ async def cb_profile_delete_confirm(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "user:main_menu:createprofile")
 async def cb_createprofile(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
+    await state.clear()
     await state.set_state(ProfileStates.waiting_sex)
     await observe("registration", callback.from_user.id, key=getattr(callback, "id", None))
     await edit_or_send(
         message=callback.message,
         user_id=callback.from_user.id,
         text="Укажи свой пол",
-        reply_markup=sex_keyboard("sex"),
+        reply_markup=await _step_keyboard(state, sex_keyboard("sex")),
     )
     
 
@@ -895,6 +860,9 @@ async def cb_disableprofile(callback: CallbackQuery, state: FSMContext):
     F.data.startswith("user:createprofile:find_sex:") |
     F.data.startswith("user:createprofile:publish:") |
     F.data.startswith("user:createprofile:family:") |
+    F.data.startswith("user:createprofile:anon_accept:") |
+    F.data.startswith("user:createprofile:anon_cancel:") |
+    F.data.startswith("user:createprofile:media:done:") |
     (F.data == "user:createprofile:anon_accept") |
     (F.data == "user:createprofile:anon_cancel") |
     (F.data == "user:createprofile:media:done")
@@ -903,7 +871,11 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
     if isinstance(update, CallbackQuery):
         current_state = await state.get_state()
         data = await state.get_data()
-        value = update.data.split(":")[-1]
+        action = _step_callback(update.data, current_state, data)
+        if action is None:
+            await update.answer("Кнопка устарела. Используйте кнопки текущего шага.", show_alert=True)
+            return
+        value = action.split(":")[-1]
         await update.answer()
 
         if current_state == ProfileStates.waiting_sex.state:
@@ -921,7 +893,7 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                 chat_id=update.from_user.id,
                 photo=FSInputFile("./assets/find_sex.jpg"),
                 caption="Кто тебе интересен?",
-                reply_markup=find_sex_keyboard(),
+                reply_markup=await _step_keyboard(state, find_sex_keyboard()),
             )
             return
 
@@ -967,6 +939,10 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                         update.from_user.id, f"owner:{update.from_user.id}"
                     )
                 if not Store.anon_access.has(update.from_user.id):
+                    payload = await asyncio.to_thread(
+                        Store.payment.create_order, update.from_user.id, "anon", None,
+                        int(ANONYMOUS_PROFILE_PRICE),
+                    )
                     await update.bot.send_message(
                         chat_id=update.from_user.id,
                         text=(
@@ -977,23 +953,12 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                             "Если удалить анкету — следующая анонимная публикация "
                             "опять потребует оплаты."
                         ),
-                        reply_markup=InlineKeyboardMarkup(
-                            inline_keyboard=[
-                                [
-                                    InlineKeyboardButton(
-                                        text="Оплатить",
-                                        pay=True,
-                                        icon_custom_emoji_id=config.FLOW_EMOJI.get("pay") or None,
-                                    )
-                                ]
-                            ]
-                        ),
                     )
                     await update.bot.send_invoice(
                         chat_id=update.from_user.id,
                         title="Анонимная публикация анкеты",
                         description="Публикация анкеты без имени и фото",
-                        payload=f"anon:{update.from_user.id}",
+                        payload=payload,
                         currency="XTR",
                         prices=[
                             LabeledPrice(
@@ -1001,13 +966,23 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                                 amount=int(ANONYMOUS_PROFILE_PRICE),
                             )
                         ],
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                            InlineKeyboardButton(
+                                text="Оплатить", pay=True,
+                                icon_custom_emoji_id=config.FLOW_EMOJI.get("pay") or None,
+                            )
+                        ]]),
                     )
                     await state.update_data(anonymous_verification=False)
                     return
                 if is_switch:
-                    updated = _update_profile(
-                        update.from_user.id, is_anonymous=True
-                    )
+                    try:
+                        updated = _update_profile(
+                            update.from_user.id, is_anonymous=True
+                        )
+                    except AnonymousAccessRequired:
+                        await _request_anon_access(update.message, state)
+                        return
                     await state.clear()
                     await update.message.answer(
                         "Анкета стала анонимной: имя, фото и город скрыты."
@@ -1023,6 +998,7 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                     chat_id=update.from_user.id,
                     text="Оплата не требуется — вы уже покупали анонимную публикацию. "
                          "Пришлите фото для верификации.",
+                    reply_markup=await _step_keyboard(state, media_done_keyboard()),
                 )
                 return
             if value in ("cancel", "anon_cancel"):
@@ -1041,7 +1017,7 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                     pass
                 await update.message.answer(
                     "Как хочешь опубликовать свою анкету?",
-                    reply_markup=publish_type_keyboard(),
+                    reply_markup=await _step_keyboard(state, publish_type_keyboard()),
                 )
             return
 
@@ -1080,10 +1056,10 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                     "открыто (с фото и именем) или анонимно (без фото и имени)?",
                 ]),
                 parse_mode="HTML",
-                reply_markup=publish_type_keyboard(),
+                reply_markup=await _step_keyboard(state, publish_type_keyboard()),
                 )
             return
-        if current_state == ProfileStates.waiting_photo.state and update.data == "user:createprofile:media:done":
+        if current_state == ProfileStates.waiting_photo.state and action == "user:createprofile:media:done":
             media_ids = data.get("medias", [])
             if not media_ids:
                 await update.answer("Нужно добавить хотя бы одно фото или видео.")
@@ -1095,45 +1071,41 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                     pass
             if data.get("edit_mode") and data.get("edit_field") == "photo":
                 user_id = update.from_user.id
-                downloaded_paths: list[str] = []
-                for file_id in media_ids:
-                    try:
-                        downloaded_paths.append(
-                            await _download_media(update.bot, user_id, file_id)
-                        )
-                    except ValueError as exc:
-                        await update.answer(f"Не удалось загрузить файл: {exc}")
-                        for path in downloaded_paths:
-                            try:
-                                os.remove(path)
-                            except OSError:
-                                pass
-                        return
-                old_media = Store.media.list(user_id=user_id)
-                updated = _update_profile(user_id, update_media=False)
-                if not updated:
-                    for path in downloaded_paths:
-                        try:
-                            os.remove(path)
-                        except OSError:
-                            pass
-                    await state.clear()
-                    return
-                for media_path in downloaded_paths:
-                    Store.media.create(
-                        user_id=user_id,
-                        path=media_path,
-                        profile_version=updated.profile_version,
+                try:
+                    prepared = await _prepare_profile_media(
+                        update.bot, state, user_id, media_ids,
+                        expected_step=data.get("step_token"),
                     )
-                for old_file in old_media:
-                    try:
-                        os.remove(old_file.path)
-                    except Exception:
-                        pass
-                    Store.media.delete(old_file.id)
+                except Exception as exc:
+                    await update.message.answer(f"Не удалось загрузить файл: {exc}")
+                    return
+                if prepared is None:
+                    return
+                token, downloaded_paths = prepared
+                committed = False
+                try:
+                    if not await _operation_current(state, token):
+                        return
+                    updated, old_paths = save_profile(
+                        user_id, {}, media_paths=downloaded_paths, require_existing=True,
+                    )
+                    committed = updated is not None
+                finally:
+                    if not committed:
+                        _remove_media_files(downloaded_paths)
+                if not updated:
+                    if await _operation_current(state, token):
+                        await state.clear()
+                    return
+                _remove_media_files(old_paths)
+                if not await _operation_current(state, token):
+                    return
                 await _finalize_profile_edit(update.message, state, user_id, updated)
                 return
-            await _finalize_profile(update.message or update, state, update.from_user.id)
+            await _finalize_profile(
+                update.message or update, state, update.from_user.id,
+                expected_step=data.get("step_token"),
+            )
             return
 
         if current_state == ProfileStates.waiting_publish.state:
@@ -1150,7 +1122,7 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                             "",
                             "открыто (с фото и именем) или анонимно (без фото и имени)?",
                         ]),
-                        reply_markup=publish_type_keyboard(),
+                        reply_markup=await _step_keyboard(state, publish_type_keyboard()),
                         parse_mode="HTML"
                     )
                 else:
@@ -1161,7 +1133,7 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                             "",
                             "открыто (с фото и именем) или анонимно (без фото и имени)?",
                         ]),
-                        reply_markup=publish_type_keyboard(),
+                        reply_markup=await _step_keyboard(state, publish_type_keyboard()),
                         parse_mode="HTML"
                     )
                 return
@@ -1177,13 +1149,13 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                 if update.message:
                     await update.message.answer(
                         "Отлично❤️ Загрузи 3 фотографии в хорошем качестве, где хорошо видно твое лицо. По желанию можно добавить 1 видео",
-                        reply_markup=media_done_keyboard(),
+                        reply_markup=await _step_keyboard(state, media_done_keyboard()),
                     )
                 else:
                     await update.bot.send_message(
                         chat_id=update.from_user.id,
                         text="Отлично❤️ Загрузи 3 фотографии в хорошем качестве, где хорошо видно твое лицо. По желанию можно добавить 1 видео",
-                        reply_markup=media_done_keyboard(),
+                        reply_markup=await _step_keyboard(state, media_done_keyboard()),
                     )
                 return
             await state.set_state(ProfileStates.waiting_anon_terms)
@@ -1192,7 +1164,7 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
                 photo=FSInputFile("./assets/is_anon.PNG"),
                 caption=ANON_TERMS_TEXT,
                 parse_mode="HTML",
-                reply_markup=anon_terms_keyboard(),
+                reply_markup=await _step_keyboard(state, anon_terms_keyboard()),
             )
         return
 
@@ -1238,7 +1210,7 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
         if current_state == ProfileStates.waiting_family.state and edit_field == "family":
             await update.answer(
                 "Выберите вариант кнопкой",
-                reply_markup=family_status_keyboard(sex=user.sex),
+                reply_markup=await _step_keyboard(state, family_status_keyboard(sex=user.sex)),
             )
             return
         if not update.text:
@@ -1347,27 +1319,27 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
         await update.bot.send_message(
             chat_id=update.from_user.id,
             text="Семейное положение:",
-            reply_markup=family_status_keyboard(sex=data.get("sex")),
+            reply_markup=await _step_keyboard(state, family_status_keyboard(sex=data.get("sex"))),
         )
         return
     elif current_state == ProfileStates.waiting_family.state:
         data = await state.get_data()
         await update.answer(
             "Выберите вариант кнопкой",
-            reply_markup=family_status_keyboard(sex=data.get("sex")),
+            reply_markup=await _step_keyboard(state, family_status_keyboard(sex=data.get("sex"))),
         )
     elif current_state == ProfileStates.waiting_sex.state:
-        await update.answer("Укажи свой пол", reply_markup=sex_keyboard("sex"))
+        await update.answer("Укажи свой пол", reply_markup=await _step_keyboard(state, sex_keyboard("sex")))
     elif current_state == ProfileStates.waiting_find_sex.state:
         await update.answer_photo(
             FSInputFile("./assets/find_sex.jpg"),
             caption="Кто тебе интересен?",
-            reply_markup=find_sex_keyboard(),
+            reply_markup=await _step_keyboard(state, find_sex_keyboard()),
         )
     elif current_state == ProfileStates.waiting_anon_terms.state:
         await update.answer(
             "Нажмите «Принял, продолжить» или «Отмена» под информацией.",
-            reply_markup=anon_terms_keyboard(),
+            reply_markup=await _step_keyboard(state, anon_terms_keyboard()),
         )
     elif current_state == ProfileStates.waiting_photo.state:
         if not update.photo and not update.video:
@@ -1385,4 +1357,4 @@ async def st_profile_states(update: Message | CallbackQuery, state: FSMContext):
         await state.update_data(medias=media_ids)
         if len(media_ids) == 1 and not data.get("edit_mode"):
             await observe("media", update.from_user.id)
-        await update.answer("Файл добавлен. Можно отправить еще или нажать «Готово».", reply_markup=media_done_keyboard())
+        await update.answer("Файл добавлен. Можно отправить еще или нажать «Готово».", reply_markup=await _step_keyboard(state, media_done_keyboard()))

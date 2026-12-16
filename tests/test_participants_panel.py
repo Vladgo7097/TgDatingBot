@@ -58,9 +58,9 @@ def test_participant_card_includes_media_and_returns_to_filtered_page(monkeypatc
     store.media.list.return_value = [SimpleNamespace(path=str(photo))]
     monkeypatch.setattr(participants, 'Store', store)
     bot = AsyncMock()
-    message = SimpleNamespace(chat=SimpleNamespace(id=1), message_id=2, bot=bot)
+    message = SimpleNamespace(chat=SimpleNamespace(id=1, type="private"), message_id=2, bot=bot)
     callback = SimpleNamespace(message=message, bot=bot, answer=AsyncMock(),
-                               data='admin:panel:participants:user:123')
+                               data='admin:panel:participants:user:123', from_user=SimpleNamespace(id=1))
     state = AsyncMock()
     state.get_data.return_value = dict(participants_status='profile', participants_page=2,
                                        participants_search='123')

@@ -1,4 +1,6 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from sqlalchemy import event
 import config
 
 from store import Store
@@ -7,14 +9,34 @@ from telegram.utilits.monitor import monitor_worker
 from telegram.utilits.metrics_server import metrics_worker
 from telegram.utilits.metrics import metrics_flush_worker
 from telegram.utilits.deepseek_worker import deepseek_worker
+from telegram.utilits.contact_delivery import (
+    initialize_contact_delivery,
+    contact_delivery_worker,
+)
 from store.elastic.indexer import ensure_index
 from utilits.city import refresh_legacy_centers
+from telegram.utilits.audit import run_sync
+from telegram.utilits.metrics_server import readiness
 
-async def shutdown(bot, tasks) -> None:
+
+def _database_connect_timeout(dialect, connection_record, connection_args, connection_params):
+    connection_params.setdefault("connect_timeout", 5)
+    options = connection_params.get("options", "")
+    connection_params["options"] = f"{options} -c statement_timeout=15000 -c lock_timeout=5000".strip()
+
+
+def configure_database_timeouts(engine):
+    if engine.dialect.name == "postgresql" and not event.contains(engine, "do_connect", _database_connect_timeout):
+        event.listen(engine, "do_connect", _database_connect_timeout)
+
+
+async def shutdown(bot, tasks, *, executor=None) -> None:
     """Гарантированная очистка при SIGTERM/SIGINT и обычном completions."""
     logger = config.logger
+    readiness.stop()
     for task in tasks:
         task.cancel()
+    for task in tasks:
         try:
             await task
         except asyncio.CancelledError:
@@ -22,19 +44,35 @@ async def shutdown(bot, tasks) -> None:
         except Exception as exc:
             logger.warning(f"[main] Фоновая задача завершилась с ошибкой: {exc}")
 
-    try:
-        await Store.metrics.flush()
-    except Exception as exc:
-        logger.warning(f"[main] Не удалось сбросить метрики: {exc}")
-    try:
-        await bot.bot.session.close()
-    except Exception as exc:
-        logger.warning(f"[main] Не удалось закрыть сессию Telegram: {exc}")
-    Store.engine.dispose()
+    if getattr(bot, "dp", None) is not None:
+        try:
+            await bot.dp.fsm.close()
+        except Exception as exc:
+            logger.warning(f"[main] Не удалось закрыть FSM: {exc}")
+    # Older workers still use plain to_thread: cancellation stops awaiting but
+    # cannot stop their SQL. Drain the owned executor before disposing resources.
+    # A separate closer thread avoids asking an executor to join itself.
+    with ThreadPoolExecutor(max_workers=1) as closer:
+        loop = asyncio.get_running_loop()
+        if executor is not None:
+            await loop.run_in_executor(closer, executor.shutdown, True)
+        try:
+            await loop.run_in_executor(closer, Store.metrics.flush)
+        except Exception as exc:
+            logger.warning(f"[main] Не удалось сбросить метрики: {exc}")
+        try:
+            await bot.bot.session.close()
+        except Exception as exc:
+            logger.warning(f"[main] Не удалось закрыть сессию Telegram: {exc}")
+        await loop.run_in_executor(closer, Store.engine.dispose)
 
 
 async def main():
     logger = config.logger
+    # Bound concurrent blocking IO, including legacy to_thread callers.
+    executor = ThreadPoolExecutor(max_workers=8)
+    asyncio.get_running_loop().set_default_executor(executor)
+    configure_database_timeouts(Store.engine)
     
     logger.info("[main] Initialization started...")
     
@@ -43,7 +81,8 @@ async def main():
     store = Store
     for attempt in range(5):
         try:
-            await asyncio.to_thread(store.init_db)
+            await run_sync(store.init_db)
+            await run_sync(initialize_contact_delivery)
             break
         except Exception as exc:
             if attempt == 4:
@@ -60,7 +99,7 @@ async def main():
         
     # Прогреваем индекс ES на старте, чтобы первый поиск пользователя не ждал ~2 сек
     try:
-        await asyncio.to_thread(ensure_index)
+        await run_sync(ensure_index)
     except Exception as exc:
         logger.warning(f"[main] ES индекс пока недоступен: {exc}")
 
@@ -84,10 +123,14 @@ async def main():
     from telegram.admin.handlers.reports import daily_reports
     reports = asyncio.create_task(daily_reports(bot.bot))
     cities = asyncio.create_task(refresh_legacy_centers())
+    contacts = asyncio.create_task(contact_delivery_worker(bot.bot))
+    tasks = (worker, monitor, metrics, metrics_flush, deepseek, reports, cities, contacts)
+    for task in tasks:
+        task.add_done_callback(readiness.worker_failed)
     try:
         await bot.start()
     finally:
-        await shutdown(bot, (worker, monitor, metrics, metrics_flush, deepseek, reports, cities))
+        await shutdown(bot, tasks, executor=executor)
 
     logger.info("[main] END")
     

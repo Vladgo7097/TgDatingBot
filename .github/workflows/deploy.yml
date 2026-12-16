@@ -4,11 +4,18 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      sha:
+        description: "Exact main SHA to test and deploy (empty = workflow SHA)"
+        required: false
+        type: string
 
 permissions:
   contents: read
 
-concurrency: tgdating-production
+concurrency:
+  group: tgdating-production
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -40,6 +47,20 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Validate deployment revision
+        id: revision
+        env:
+          REQUESTED_SHA: ${{ inputs.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$REQUESTED_SHA"
+          git merge-base --is-ancestor "$REQUESTED_SHA" origin/main
+          echo "sha=$REQUESTED_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -71,15 +92,26 @@ jobs:
           ssh-keyscan -H 77.90.2.105 >> ~/.ssh/known_hosts
 
       - name: Pull and restart bot on server
+        env:
+          TESTED_SHA: ${{ steps.revision.outputs.sha }}
         run: |
-          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o ConnectTimeout=30 root@77.90.2.105 "bash -se -- $GITHUB_SHA" <<'REMOTE'
+          set -euo pipefail
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o ConnectTimeout=30 root@77.90.2.105 "bash -se -- $TESTED_SHA" <<'REMOTE'
+            set -euo pipefail
             cd /opt/TgDatingBot
             docker compose config --quiet
             test -s app/config.json
-            /usr/local/bin/deploy-tgdating.sh
+            git diff --quiet
+            git diff --cached --quiet
+            git fetch --no-tags origin main
+            test "$(git rev-parse origin/main)" = "$1"
+            git update-ref refs/tgdating/previous "$(git rev-parse HEAD)"
+            git switch --detach "$1"
             test "$(git rev-parse HEAD)" = "$1"
+            docker compose up -d --build
             for attempt in {1..30}; do
-              if docker exec app python -c 'from urllib.request import urlopen; assert b"bot_fsm_states " in urlopen("http://127.0.0.1:9091/metrics", timeout=3).read()' 2>/dev/null; then
+              if docker exec app python -c 'from urllib.request import urlopen; assert urlopen("http://127.0.0.1:9091/ready", timeout=3).status == 200' 2>/dev/null; then
+                test "$(git rev-parse HEAD)" = "$1"
                 echo "Bot ready at $1"
                 exit 0
               fi

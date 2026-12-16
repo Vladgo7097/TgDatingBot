@@ -5,6 +5,15 @@ from types import SimpleNamespace
 from aiogram.types import Chat, Message, User
 
 from telegram.middlewares.logging import UserActionLoggingMiddleware
+from store import Store
+import pytest
+
+pytestmark = pytest.mark.no_database
+
+
+@pytest.fixture(autouse=True)
+def fake_activity(monkeypatch):
+    monkeypatch.setattr(Store.start, "record_activity", lambda *args: None)
 
 
 def test_logging_does_not_leak_message_text(caplog):

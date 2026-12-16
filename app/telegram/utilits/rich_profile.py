@@ -1,4 +1,5 @@
 import os
+import re
 
 from aiogram import Bot
 from aiogram.types import (
@@ -59,17 +60,16 @@ def _profile_header(user):
 
 
 def _profile_sections(text: str | None) -> list[tuple[str, str]]:
-    result: list[tuple[str, str]] = []
     if not text:
-        return result
-    for part in (p.strip() for p in text.split("\n\n")):
-        if not part:
-            continue
-        for prefix, title in PROFILE_SECTIONS.items():
-            if part.startswith(prefix):
-                _, _, value = part.partition(":")
-                result.append((title, value.strip()))
-                break
+        return []
+    # Only a known heading at a section boundary starts a new answer. Blank
+    # lines within an answer remain part of that answer, including legacy text.
+    headings = "|".join(re.escape(title) for title in PROFILE_SECTIONS)
+    matches = list(re.finditer(rf"(?:\A|\n\n)({headings}):[ \t]*", text))
+    result: list[tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        result.append((PROFILE_SECTIONS[match[1]], text[match.end():end].strip()))
     return result
 
 

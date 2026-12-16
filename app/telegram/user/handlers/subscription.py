@@ -1,5 +1,5 @@
 import math
-from datetime import timedelta
+import asyncio
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -86,6 +86,18 @@ def _record_stars_payment(
 ) -> bool:
     """Проверить сумму/валюту и атомарно записать платёж. False — дубликат."""
     payment = message.successful_payment
+    order = Store.payment.get_order(payment.invoice_payload)
+    if (order is None and payment_type == "sub_auto"
+            and getattr(payment, "is_recurring", False)
+            and Store.payment.active_subscription_charge_ids(message.from_user.id)
+            and payment.currency == "XTR" and payment.total_amount > 0):
+        # A legacy contract may predate order snapshots. Telegram's recurring
+        # receipt carries its actual contracted price, independent of today's tariff.
+        Store.payment.create_order(message.from_user.id, payment_type, plan_id,
+                                   payment.total_amount, payload=payment.invoice_payload)
+        order = Store.payment.get_order(payment.invoice_payload)
+    if order:
+        expected_amount = order.amount
     if payment.currency != "XTR" or payment.total_amount != expected_amount:
         raise ValueError("invalid payment")
     return Store.payment.register_stars(
@@ -96,28 +108,8 @@ def _record_stars_payment(
         amount=payment.total_amount,
         currency=payment.currency,
         plan_id=plan_id,
+        is_first_recurring=bool(getattr(payment, "is_first_recurring", False)),
     )
-
-
-def _apply_subscription(user_id: int, plan_id: int) -> bool:
-    user = Store.user.get_by_user_id(user_id)
-    if not user:
-        return False
-
-    plan = SUBSCRIPTION_PLANS.get(plan_id)
-    if not plan:
-        return False
-
-    now = utc_now()
-    expires = user.expire_subscription_date
-    base = expires if expires and expires > now else now
-    new_expires = base + timedelta(days=plan["days"])
-    Store.user.update(
-        user.id,
-        expire_subscription_date=new_expires,
-        subscription_plan=plan_id,
-    )
-    return True
 
 
 @router.callback_query(F.data == "user:main_menu:paysub")
@@ -170,11 +162,12 @@ async def cb_buy_subscription(callback: CallbackQuery):
         30: config.SUBSCRIPTION_PRICE_30_DAYS,
     }
     try:
+        payload = await asyncio.to_thread(Store.payment.create_order, user_id, "sub", plan_id, int(prices[plan_id]))
         await callback.bot.send_invoice(
             chat_id=user_id,
             title=f"Подписка «5 метров Знакомства» — {plan['title']}",
             description=plan["description"],
-            payload=f"sub:{plan_id}:{user_id}",
+            payload=payload,
             currency="XTR",
             prices=[
                 LabeledPrice(
@@ -203,10 +196,11 @@ async def cb_buy_auto_subscription(callback: CallbackQuery):
         return
 
     try:
+        payload = await asyncio.to_thread(Store.payment.create_order, user_id, "sub_auto", 30, int(config.SUBSCRIPTION_PRICE_30_DAYS))
         link = await callback.bot.create_invoice_link(
             title="Подписка «5 метров Знакомства» — 30 дней",
             description="Автопродление каждые 30 дней",
-            payload=f"sub_auto:{user_id}",
+            payload=payload,
             currency="XTR",
             prices=[
                 LabeledPrice(
@@ -243,7 +237,15 @@ async def cb_buy_auto_subscription(callback: CallbackQuery):
 
 
 @router.pre_checkout_query()
-async def pre_checkout(query: PreCheckoutQuery):
+async def pre_checkout(query: PreCheckoutQuery, state: FSMContext = None):
+    order = await asyncio.to_thread(Store.payment.get_order, query.invoice_payload)
+    if order:
+        valid = (order.user_id == query.from_user.id and order.currency == query.currency
+                 and order.amount == query.total_amount)
+        if valid and order.payment_type == "anon":
+            await _bind_anonymous_checkout(query, state)
+        await query.answer(ok=valid, error_message=None if valid else "Параметры платежа не совпадают со счётом.")
+        return
     parts = query.invoice_payload.split(":")
     valid = False
 
@@ -270,50 +272,94 @@ async def pre_checkout(query: PreCheckoutQuery):
                 or Store.user.get_by_user_id(user_id) is not None
             )
 
+    if valid:
+        payment_type = parts[0]
+        plan_id = int(parts[1]) if payment_type == "sub" else (30 if payment_type == "sub_auto" else None)
+        expected = (config.ANONYMOUS_PROFILE_PRICE if payment_type == "anon" else {
+            3: config.SUBSCRIPTION_PRICE_3_DAYS, 7: config.SUBSCRIPTION_PRICE_7_DAYS,
+            30: config.SUBSCRIPTION_PRICE_30_DAYS,
+        }.get(plan_id))
+        # Legacy links get an immutable snapshot before authorizing the charge.
+        valid = query.currency == "XTR" and query.total_amount == expected
+        if valid:
+            await asyncio.to_thread(Store.payment.create_order, query.from_user.id,
+                                    payment_type, plan_id, expected, payload=query.invoice_payload)
+            valid = await asyncio.to_thread(Store.payment.validate_order, query.invoice_payload,
+                                            query.from_user.id, query.total_amount, query.currency)
+            if valid and payment_type == "anon":
+                await _bind_anonymous_checkout(query, state)
     await query.answer(
         ok=valid,
         error_message=None if valid else "Платёж недействителен, обратитесь в поддержку.",
     )
 
 
-@router.message(F.subscription)
-async def subscription_updated(message: Message):
-    subscription = message.subscription
-    parts = (subscription.invoice_payload or "").split(":")
-    plan_id = 30
-    try:
-        if len(parts) == 2 and parts[0] == "sub_auto":
-            user_id = int(parts[1])
-        elif len(parts) == 3 and parts[0] == "sub":
-            plan_id = int(parts[1])
-            user_id = int(parts[2])
-        else:
-            return
-    except ValueError:
-        return
-    if not message.from_user or user_id != message.from_user.id:
-        return
-    user = Store.user.get_by_user_id(user_id)
-    if not user:
-        return
+async def _bind_anonymous_checkout(query, state):
+    if state is not None and await state.get_state() == ProfileStates.waiting_anon_terms.state:
+        data = await state.get_data()
+        await asyncio.to_thread(Store.payment.bind_anonymous_operation,
+                                query.from_user.id, query.invoice_payload, data.get("step_token"))
 
-    state = (subscription.state or "").lower()
-    if "cancel" in state:
-        # Telegram сообщает только об отключении будущих списаний:
-        # уже оплаченный период остаётся доступным.
-        answer = "Автопродление отключено. Доступ сохраняется до конца оплаченного периода."
-    elif "active" in state or "renew" in state:
-        _apply_subscription(user_id, plan_id)
-        answer = "Состояние подписки обновлено."
-    else:
-        answer = "Состояние подписки обновлено."
-    await message.answer(answer)
+
+async def _resume_anonymous_operation(message, state):
+    """Resume only the checkout's current step; completed purchases never reapply edits."""
+    if state is None:
+        return False
+    current = await state.get_state()
+    data = await state.get_data()
+    is_edit = bool(data.get("edit_mode"))
+    if is_edit and data.get("edit_field") != "publish_type":
+        return False
+    waiting_terms = current == ProfileStates.waiting_anon_terms.state
+    partial_photo = (not is_edit and current == ProfileStates.waiting_photo.state
+                     and data.get("anonymous_verification") is True)
+    if not (waiting_terms or partial_photo):
+        return False
+    user_id = message.from_user.id
+    charge_id = message.successful_payment.telegram_payment_charge_id
+    token = data.get("step_token")
+    status = await asyncio.to_thread(Store.payment.anonymous_operation_status, user_id, charge_id, token,
+                                     require_no_profile=not is_edit)
+    if status is None:
+        return False
+    if is_edit:
+        if status == "pending":
+            if not await asyncio.to_thread(Store.payment.apply_anonymous_profile, user_id, charge_id, token):
+                return False
+        # A crash after SQL commit can leave this exact edit's FSM uncleared.
+        # The durable completion marker prevents repeating its profile mutation.
+        await state.clear()
+        await message.answer("Оплата принята. Анкета стала анонимной: имя, фото и город скрыты.")
+        try:
+            await send_profile(message.bot, user_id)
+        except Exception as exc:
+            logger.warning("[subscription] Не удалось показать оплаченную анкету: %s", type(exc).__name__)
+        return True
+    if status == "completed":
+        return False
+    await state.update_data(is_anonymous=True, anonymous_verification=True,
+                            anonymous_charge_id=charge_id)
+    await state.set_state(ProfileStates.waiting_photo)
+    await asyncio.to_thread(Store.payment.complete_anonymous_operation, user_id, charge_id, token)
+    await message.answer("Оплата подтверждена.")
+    await message.answer("Пришлите фото для верификации.")
+    return True
+
+
+async def subscription_updated(message: Message):
+    """Compatibility entry point; actual renewals arrive as successful_payment."""
+    if message.successful_payment:
+        await successful_payment(message, None)
 
 
 @router.message(F.successful_payment)
 async def successful_payment(message: Message, state: FSMContext):
     payment = message.successful_payment
     parts = payment.invoice_payload.split(":")
+    order = await asyncio.to_thread(Store.payment.get_order, payment.invoice_payload)
+    if order:
+        parts = (["sub", str(order.plan_id), str(order.user_id)] if order.payment_type == "sub"
+                 else [order.payment_type, str(order.user_id)])
 
     if len(parts) == 2 and parts[0] == "anon":
         try:
@@ -325,44 +371,18 @@ async def successful_payment(message: Message, state: FSMContext):
             await message.answer("Платёж предназначен другому пользователю.")
             return
         try:
-            if not _record_stars_payment(
+            created = await asyncio.to_thread(_record_stars_payment,
                 message, "anon", None, config.ANONYMOUS_PROFILE_PRICE
-            ):
-                await message.answer("Этот платёж уже обработан.")
-                return
+            )
         except ValueError:
             await message.answer("Неверная сумма или валюта платежа.")
             return
-        charge_user = Store.user.get_by_user_id(target_user_id)
-        if charge_user:
-            Store.user.update(
-                charge_user.id,
-                last_star_charge_id=payment.telegram_payment_charge_id,
-                last_star_payment_type="anon",
-            )
-        Store.anon_access.grant(
-            target_user_id, payment.telegram_payment_charge_id
-        )
-        fsm_data = await state.get_data()
-        if (
-            fsm_data.get("edit_mode")
-            and fsm_data.get("edit_field") == "publish_type"
-        ):
-            if charge_user:
-                Store.user.update(charge_user.id, is_anonymous=True)
-            await state.clear()
-            await message.answer(
-                "Оплата принята. Анкета стала анонимной: имя, фото и город скрыты."
-            )
-            try:
-                await send_profile(message.bot, target_user_id)
-            except Exception:
-                pass
+        if await _resume_anonymous_operation(message, state):
             return
-        await state.update_data(is_anonymous=True, anonymous_verification=True)
-        await state.set_state(ProfileStates.waiting_photo)
-        await message.answer("Оплата подтверждена.")
-        await message.answer("Пришлите фото для верификации.")
+        await message.answer(
+            "Оплата подтверждена. Право на анонимную публикацию сохранено."
+            if created else "Этот платёж уже обработан."
+        )
         return
 
     if len(parts) == 2 and parts[0] == "sub_auto":
@@ -375,23 +395,13 @@ async def successful_payment(message: Message, state: FSMContext):
             await message.answer("Платёж предназначен другому пользователю.")
             return
         try:
-            if not _record_stars_payment(
+            if not await asyncio.to_thread(_record_stars_payment,
                 message, "sub_auto", 30, config.SUBSCRIPTION_PRICE_30_DAYS
             ):
                 await message.answer("Этот платёж уже обработан.")
                 return
         except ValueError:
             await message.answer("Неверная сумма или валюта платежа.")
-            return
-        charge_user = Store.user.get_by_user_id(target_user_id)
-        if charge_user:
-            Store.user.update(
-                charge_user.id,
-                last_star_charge_id=payment.telegram_payment_charge_id,
-                last_star_payment_type="sub_auto",
-            )
-        if not _apply_subscription(target_user_id, 30):
-            await message.answer("Не удалось активировать подписку")
             return
         await message.answer(
             "Подписка с автопродлением активирована ✅",
@@ -423,23 +433,11 @@ async def successful_payment(message: Message, state: FSMContext):
         await message.answer("Неизвестный тариф.")
         return
     try:
-        if not _record_stars_payment(message, "sub", plan_id, expected):
+        if not await asyncio.to_thread(_record_stars_payment, message, "sub", plan_id, expected):
             await message.answer("Этот платёж уже обработан.")
             return
     except ValueError:
         await message.answer("Неверная сумма или валюта платежа.")
-        return
-
-    charge_user = Store.user.get_by_user_id(target_user_id)
-    if charge_user:
-        Store.user.update(
-            charge_user.id,
-            last_star_charge_id=payment.telegram_payment_charge_id,
-            last_star_payment_type="sub",
-        )
-
-    if not _apply_subscription(target_user_id, plan_id):
-        await message.answer("Не удалось активировать подписку")
         return
 
     await message.answer("Подписка активирована ✅", reply_markup=_stars_keyboard())
@@ -448,25 +446,24 @@ async def successful_payment(message: Message, state: FSMContext):
 @router.message(Command("cancelsubscription"))
 async def cmd_cancel_subscription(message: Message):
     """Пользователь сам отключает автопродление Stars-подписки."""
-    user = Store.user.get_by_user_id(message.from_user.id)
-    if (
-        not user
-        or not user.last_star_charge_id
-        or user.last_star_payment_type not in ("sub", "sub_auto")
-    ):
+    user_id = message.from_user.id
+    charge_ids = await asyncio.to_thread(Store.payment.active_subscription_charge_ids, user_id)
+    if not charge_ids:
         await message.answer("У вас нет активной Stars-подписки.")
         return
 
     try:
-        ok = await message.bot.edit_user_star_subscription(
-            message.from_user.id, user.last_star_charge_id, True
-        )
+        ok = True
+        for charge_id in charge_ids:
+            cancelled = await message.bot.edit_user_star_subscription(user_id, charge_id, True)
+            if cancelled:
+                await asyncio.to_thread(Store.payment.mark_subscription_cancelled, user_id, charge_id)
+            ok = ok and bool(cancelled)
     except Exception as e:
         await message.answer(f"Не удалось отключить автопродление: {e}")
         return
 
     if ok:
-        # Тип платежа оставляем: по нему /refund понимает, что нужно снять подписку
         await message.answer(
             "Автопродление отключено. Доступ к подписке сохраняется до конца "
             "уже оплаченного периода."

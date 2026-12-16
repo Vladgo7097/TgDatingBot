@@ -17,6 +17,7 @@ from telegram.admin.handlers import reports
 from telegram.admin.handlers.reports import claim_reports, finish_report
 from telegram.user.handlers import likes, search
 from telegram.utilits.dashboard import chart, render
+from telegram.utilits import contact_delivery
 
 
 @pytest.fixture
@@ -99,17 +100,30 @@ def test_forget_keeps_anonymous_totals_and_deduplicates(db):
 
 @pytest.mark.parametrize('fail, expected', [(False, 'contacts'), (True, 'contact_error')])
 def test_contacts_require_two_successful_sends(monkeypatch, fail, expected):
-    callback = SimpleNamespace(data='user:match:reveal:11', from_user=SimpleNamespace(id=7),
-                               answer=AsyncMock(), message=AsyncMock(), bot=AsyncMock())
-    if fail:
-        callback.bot.send_message.side_effect = [None, RuntimeError('send failed')]
-    monkeypatch.setattr(Store.match, 'confirm_reveal', lambda *_: (True, 8))
-    monkeypatch.setattr(Store.match, 'claim_contact_send', lambda *_: True)
-    monkeypatch.setattr(likes, '_build_contact_link', AsyncMock(return_value='link'))
+    states = _contact_jobs(monkeypatch, 11)
+    sender = AsyncMock(side_effect=[None, RuntimeError('send failed')] if fail else [None, None])
+    monkeypatch.setattr(contact_delivery, '_send_contact', sender)
     observer = AsyncMock()
-    monkeypatch.setattr(likes, 'observe', observer)
-    asyncio.run(likes.cb_match_reveal(callback))
-    observer.assert_awaited_once_with(expected, 7, peer_id=8)
+    monkeypatch.setattr(contact_delivery, 'observe', observer)
+    result = asyncio.run(contact_delivery.deliver_match_contacts(AsyncMock(), 11))
+    assert result is (not fail)
+    assert states == {1: 'sent', 2: 'pending' if fail else 'sent'}
+    assert sender.await_count == 2
+    observer.assert_awaited_once_with(expected, 7, peer_id=8, key='contact-match:11')
+
+
+def _contact_jobs(monkeypatch, match_id):
+    states = {1: 'pending', 2: 'pending'}
+    rows = [SimpleNamespace(id=1, recipient_id=7, target_id=8),
+            SimpleNamespace(id=2, recipient_id=8, target_id=7)]
+    pair = SimpleNamespace(first_revealed=False, second_revealed=False), 7, 8
+    monkeypatch.setattr(contact_delivery, '_enqueue', lambda *_: True)
+    monkeypatch.setattr(contact_delivery, '_rows', lambda *_: rows)
+    monkeypatch.setattr(contact_delivery, '_current_pair', lambda *_: pair)
+    monkeypatch.setattr(contact_delivery, '_claim', lambda row_id, **kw: 'token' if states[row_id] == 'pending' else None)
+    monkeypatch.setattr(contact_delivery, '_finish', lambda row_id, token, state: states.__setitem__(row_id, state))
+    monkeypatch.setattr(contact_delivery, '_complete', lambda *_: all(value == 'sent' for value in states.values()))
+    return states
 
 
 @pytest.mark.parametrize('owner, chat', [(False,7), (True,-100)])
@@ -127,15 +141,18 @@ def test_no_fabricated_history(db):
 
 
 def test_direct_match_includes_text_fallback(monkeypatch):
-    monkeypatch.setattr(Store.user, 'get_by_user_id', lambda uid: SimpleNamespace(is_anonymous=False))
-    monkeypatch.setattr(search, '_build_contact_link', AsyncMock(return_value='link'))
-    monkeypatch.setattr(search, 'send_rich_match', AsyncMock(side_effect=[None, RuntimeError()]))
+    states = _contact_jobs(monkeypatch, 42)
+    monkeypatch.setattr(contact_delivery, 'send_rich_match', AsyncMock(side_effect=[None, RuntimeError()]))
     observer = AsyncMock()
-    monkeypatch.setattr(search, 'observe', observer)
+    monkeypatch.setattr(contact_delivery, 'observe', observer)
     bot = AsyncMock()
-    asyncio.run(search._send_match_messages(bot, 7, 8, 42))
+    bot.get_chat.return_value = SimpleNamespace(username='friend')
+    assert asyncio.run(contact_delivery.deliver_match_contacts(bot, 42))
     bot.send_message.assert_awaited_once()
-    observer.assert_awaited_once_with('contacts', 7, peer_id=8)
+    assert bot.send_message.await_args.kwargs['protect_content'] is True
+    assert 'https://t.me/friend' in bot.send_message.await_args.kwargs['text']
+    assert states == {1: 'sent', 2: 'sent'}
+    observer.assert_awaited_once_with('contacts', 7, peer_id=8, key='contact-match:42')
 
 
 def test_report_claim_survives_worker_restart(db):

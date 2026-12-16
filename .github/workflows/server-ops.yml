@@ -1,0 +1,77 @@
+name: Server operations (VPN-independent)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to do on the production server"
+        required: true
+        default: "status"
+        type: choice
+        options:
+          - status
+          - logs
+          - deploy
+          - stats
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Delegate exact main revision to the tested deployment workflow
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: commit } = await github.rest.repos.getCommit({ ...context.repo, ref: 'main' });
+            await github.rest.actions.createWorkflowDispatch({
+              ...context.repo,
+              workflow_id: 'deploy.yml',
+              ref: 'main',
+              inputs: { sha: commit.sha }
+            });
+            await core.summary.addRaw(`Deployment requested for ${commit.sha}; tests, production concurrency and readiness run in deploy.yml.`).write();
+
+  ops:
+    if: github.ref == 'refs/heads/main' && inputs.action != 'deploy'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H 77.90.2.105 >> ~/.ssh/known_hosts
+
+      - name: Status
+        if: inputs.action == 'status'
+        run: |
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes root@77.90.2.105 '
+            cd /opt/TgDatingBot
+            echo "BRANCH=$(git branch --show-current)"
+            echo "HEAD=$(git rev-parse --short HEAD)"
+            git status --short
+            docker ps --format "{{.Names}} {{.Status}}"
+            free -h
+            df -h /
+          ' 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: App logs
+        if: inputs.action == 'logs'
+        run: |
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes root@77.90.2.105 \
+            'docker compose -f /opt/TgDatingBot/docker-compose.yml logs --tail=120 app' \
+            2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Database stats
+        if: inputs.action == 'stats'
+        run: |
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes root@77.90.2.105 \
+            'docker exec tgdatingbot-postgres-1 psql -U tgdating -d tgdating -c "SELECT count(*) AS users FROM \"Users\""' \
+            2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message
 
 import config
 from store import Store
+from telegram.utilits.audit import run_sync
 
 
 class UserActionLoggingMiddleware(BaseMiddleware):
@@ -16,7 +16,7 @@ class UserActionLoggingMiddleware(BaseMiddleware):
         user_id = getattr(from_user, "id", None)
         if user_id is not None:
             try:
-                await asyncio.to_thread(Store.start.record_activity, user_id, getattr(from_user, "username", None))
+                await run_sync(Store.start.record_activity, user_id, getattr(from_user, "username", None))
             except Exception:
                 config.logger.exception("Не удалось записать активность участника")
 

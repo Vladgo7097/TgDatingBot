@@ -3,6 +3,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefaul
 
 from config import LIST_ADMIN_USER_ID, logger
 from store import Store
+from telegram.utilits.audit import run_sync
 
 USER_COMMANDS = [
     BotCommand(command="start", description="Начать работу с ботом"),
@@ -40,14 +41,16 @@ def admin_ids() -> list[int]:
     return list(dict.fromkeys(ids))
 
 
-async def set_default_commands(bot: Bot) -> None:
+async def set_default_commands(bot: Bot, *, strict: bool = False) -> None:
     try:
         await bot.set_my_commands(USER_COMMANDS, scope=BotCommandScopeDefault())
     except Exception as e:
+        if strict:
+            raise
         logger.warning(f"[commands] Не удалось установить базовое меню: {e}")
 
 
-async def set_admin_commands(bot: Bot, admin_id: int, *, remove: bool = False) -> None:
+async def set_admin_commands(bot: Bot, admin_id: int, *, remove: bool = False, strict: bool = False) -> None:
     """Выдать или убрать персональное меню администратора без перезапуска бота."""
     try:
         if remove:
@@ -58,12 +61,14 @@ async def set_admin_commands(bot: Bot, admin_id: int, *, remove: bool = False) -
                 scope=BotCommandScopeChat(chat_id=admin_id),
             )
     except Exception as e:
+        if strict:
+            raise
         logger.warning(f"[commands] Не удалось обновить меню для {admin_id}: {e}")
 
 
-async def setup_commands(bot: Bot) -> None:
-    await set_default_commands(bot)
-    ids = admin_ids()
+async def setup_commands(bot: Bot, *, strict: bool = False) -> None:
+    await set_default_commands(bot, strict=strict)
+    ids = await run_sync(admin_ids)
     for admin_id in ids:
-        await set_admin_commands(bot, admin_id)
+        await set_admin_commands(bot, admin_id, strict=strict)
     logger.info(f"[commands] Меню команд обновлено: базовое + {len(ids)} админ(ов)")

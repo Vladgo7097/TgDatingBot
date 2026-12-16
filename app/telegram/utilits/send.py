@@ -2,159 +2,101 @@ import os
 from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, FSInputFile, InputMediaPhoto, InputMediaVideo
 
+def _text_chunks(text: str, limit: int = 4096) -> list[str]:
+    """Split on Unicode boundaries, counting Telegram's UTF-16 code units."""
+    chunks, current, size = [], [], 0
+    for char in text:
+        width = 2 if ord(char) > 0xFFFF else 1
+        if size + width > limit:
+            chunks.append("".join(current))
+            current, size = [], 0
+        current.append(char)
+        size += width
+    if current:
+        chunks.append("".join(current))
+    return chunks
+
+
 async def _send_with_files(
     bot: Bot,
     user_id: int,
     text: str,
     reply_markup: InlineKeyboardMarkup = None,
     file_paths: list[str] = None,
-    media_group: bool = False
-    ):
-
-    if file_paths:
-        resolved_paths = []
-        for path in file_paths:
-            if not path:
-                continue
-            normalized = _normalize_file_path(path)
-            if os.path.exists(normalized):
-                resolved_paths.append(normalized)
-        file_paths = resolved_paths
-
-    if not file_paths:
-        await bot.send_message(
-            chat_id=user_id,
-            text=text,
-            reply_markup=reply_markup
+    media_group: bool = False,
+    protect_content: bool = True,
+):
+    paths = [_normalize_file_path(path) for path in (file_paths or []) if path]
+    paths = [path for path in paths if os.path.isfile(path)]
+    caption_ok = bool(text and len(text.encode("utf-16-le")) // 2 <= 1024)
+    caption_used = False
+    if len(paths) == 1:
+        kind = _get_file_type(paths[0])
+        caption_used = caption_ok and kind not in {"sticker", "video_note"}
+        await _send_single_file(
+            bot, user_id, paths[0], kind,
+            caption=text if caption_used else None,
+            reply_markup=reply_markup if caption_used else None,
+            protect_content=protect_content,
         )
-        return
-    
-    # Отправка одиночного файла
-    if len(file_paths) == 1:
-        # Определяем тип файла по расширению
-        file_methods = {
-            'photo': bot.send_photo,
-            'video': bot.send_video,
-            'document': bot.send_document,
-            'audio': bot.send_audio,
-            'animation': bot.send_animation,
-            'voice': bot.send_voice,
-            'video_note': bot.send_video_note,
-            'sticker': bot.send_sticker,
-        }
-        
-        file_path = _normalize_file_path(file_paths[0])
-        file_type = _get_file_type(file_path)
-        
-        if file_type in file_methods:
-            input_file = FSInputFile(file_path)
-            
-            params = {
-                'chat_id': user_id,
-                'reply_markup': reply_markup,
-            }
-            
-            if file_type in ['photo', 'video', 'animation'] and text:
-                params['caption'] = text
-            
-            if file_type == 'photo':
-                params['photo'] = input_file
-            elif file_type == 'video':
-                params['video'] = input_file
-            elif file_type == 'document':
-                params['document'] = input_file
-            elif file_type == 'audio':
-                params['audio'] = input_file
-                if text:
-                    params['title'] = text
-            elif file_type == 'animation':
-                params['animation'] = input_file
-            elif file_type == 'voice':
-                params['voice'] = input_file
-            elif file_type == 'video_note':
-                params['video_note'] = input_file
-            elif file_type == 'sticker':
-                params['sticker'] = input_file
-            
-            await file_methods[file_type](**params)
-            
-            if file_type not in ['photo', 'video', 'animation'] and text:
-                await bot.send_message(
-                    chat_id=user_id,
-                    text=text,
-                    reply_markup=reply_markup
-                )
-    
-    # Отправка медиагруппы (только фото/видео)
-    else:
-        media = []
-        caption_used = False
-        for file_path in file_paths:
-            file_path = _normalize_file_path(file_path)
-            file_type = _get_file_type(file_path)
-
-            use_caption = bool(text and reply_markup is None and not caption_used)
-            if file_type == 'photo':
-                input_file = FSInputFile(file_path)
-                media.append(
-                    InputMediaPhoto(media=input_file, caption=text if use_caption else None)
-                )
-                caption_used = caption_used or use_caption
-            elif file_type == 'video':
-                input_file = FSInputFile(file_path)
-                media.append(
-                    InputMediaVideo(media=input_file, caption=text if use_caption else None)
-                )
-                caption_used = caption_used or use_caption
+    elif paths:
+        visual = []
+        for path in paths:
+            kind = _get_file_type(path)
+            if kind in {"photo", "video"}:
+                visual.append((path, kind))
             else:
-                # Неподдерживаемые типы для медиагруппы отправляем отдельно
+                await _send_single_file(bot, user_id, path, kind, protect_content=protect_content)
+        for start in range(0, len(visual), 10):
+            batch = visual[start:start + 10]
+            use_caption = caption_ok and reply_markup is None and not caption_used
+            if len(batch) == 1:
+                path, kind = batch[0]
                 await _send_single_file(
-                    bot=bot,
-                    user_id=user_id,
-                    file_path=file_path,
-                    file_type=file_type
+                    bot, user_id, path, kind, caption=text if use_caption else None,
+                    protect_content=protect_content,
                 )
-
-        if media:
-            await bot.send_media_group(
-                chat_id=user_id,
-                media=media
-            )
-
-        # Текст мог не попасть в caption: смешанные файлы или отдельная клавиатура
-        if reply_markup or (text and not caption_used):
+            else:
+                media = [
+                    (InputMediaPhoto if kind == "photo" else InputMediaVideo)(
+                        media=FSInputFile(path),
+                        caption=text if use_caption and index == 0 else None,
+                        parse_mode=None,
+                    )
+                    for index, (path, kind) in enumerate(batch)
+                ]
+                await bot.send_media_group(chat_id=user_id, media=media, protect_content=protect_content)
+            caption_used = caption_used or use_caption
+    if not caption_used:
+        chunks = _text_chunks(text or ("Выберите действие." if reply_markup else ""))
+        for index, chunk in enumerate(chunks):
             await bot.send_message(
-                chat_id=user_id,
-                text=text,
-                reply_markup=reply_markup
+                chat_id=user_id, text=chunk, parse_mode=None,
+                reply_markup=reply_markup if index == len(chunks) - 1 else None,
+                protect_content=protect_content,
             )
+
 
 async def _send_single_file(
     bot: Bot,
     user_id: int,
     file_path: str,
-    file_type: str
+    file_type: str,
+    *,
+    caption: str | None = None,
+    reply_markup=None,
+    protect_content: bool = True,
 ):
-    """Отправка одиночного файла"""
-    file_path = _normalize_file_path(file_path)
-    input_file = FSInputFile(file_path)
-    
-    if file_type == 'photo':
-        await bot.send_photo(chat_id=user_id, photo=input_file)
-    elif file_type == 'video':
-        await bot.send_video(chat_id=user_id, video=input_file)
-    elif file_type == 'document':
-        await bot.send_document(chat_id=user_id, document=input_file)
-    elif file_type == 'audio':
-        await bot.send_audio(chat_id=user_id, audio=input_file)
-    elif file_type == 'animation':
-        await bot.send_animation(chat_id=user_id, animation=input_file)
-    elif file_type == 'voice':
-        await bot.send_voice(chat_id=user_id, voice=input_file)
-    elif file_type == 'video_note':
-        await bot.send_video_note(chat_id=user_id, video_note=input_file)
-    elif file_type == 'sticker':
-        await bot.send_sticker(chat_id=user_id, sticker=input_file)
+    params = {
+        "chat_id": user_id,
+        file_type: FSInputFile(_normalize_file_path(file_path)),
+        "protect_content": protect_content,
+    }
+    if file_type != "video_note" and reply_markup is not None:
+        params["reply_markup"] = reply_markup
+    if caption and file_type not in {"sticker", "video_note"}:
+        params.update(caption=caption, parse_mode=None)
+    return await getattr(bot, f"send_{file_type}")(**params)
             
 def _get_file_type(file_path: str) -> str:
     """Определяет тип файла по расширению"""

@@ -9,18 +9,16 @@
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 
+if __package__:
+    from .audit_validation import validate_audit_tree
+else:
+    from audit_validation import validate_audit_tree
+
 ROOT = Path(__file__).resolve().parent.parent
 TREE = ROOT / "AUDIT_TREE.json"
-ALLOWED_STATUS = {"fixed", "open", "needs_recheck"}
-
-
-def norm(text: str) -> str:
-    """Схлопываем пробелы/переносы: отступы и переносы строк не должны ломать проверку."""
-    return re.sub(r"\s+", " ", text).strip()
 
 
 def main() -> int:
@@ -35,61 +33,14 @@ def main() -> int:
         print(f"Не удалось прочитать {TREE}: {exc}", file=sys.stderr)
         return 2
 
-    nodes = tree.get("nodes", [])
-    if args.id:
-        nodes = [n for n in nodes if n.get("id") == args.id]
-        if not nodes:
-            print(f"Узел {args.id!r} не найден", file=sys.stderr)
-            return 2
-
-    problems: list[dict] = []
-    seen: set[str] = set()
-    checked_fixed = 0
-
-    for node in nodes:
-        node_id = node.get("id", "<без id>")
-        if node_id in seen:
-            problems.append({"id": node_id, "reason": "дублирующийся id"})
-        seen.add(node_id)
-
-        status = node.get("status")
-        if status not in ALLOWED_STATUS:
-            problems.append({"id": node_id, "reason": f"неизвестный status: {status}"})
-            continue
-
-        rel_path = node.get("path", "")
-        path = ROOT / rel_path
-        if not path.is_file():
-            problems.append({"id": node_id, "reason": f"файл не найден: {rel_path}"})
-            continue
-
-        fingerprint = norm(node.get("fingerprint", ""))
-        if not fingerprint:
-            problems.append({"id": node_id, "reason": "пустой fingerprint"})
-            continue
-
-        code = norm(path.read_text(encoding="utf-8", errors="replace"))
-        if fingerprint not in code:
-            problems.append(
-                {
-                    "id": node_id,
-                    "reason": "fingerprint не найден — код изменился, место нужно перепроверить",
-                    "path": rel_path,
-                    "symbol": node.get("symbol"),
-                }
-            )
-
-        for test in node.get("tests", []):
-            if not (ROOT / test).is_file():
-                problems.append({"id": node_id, "reason": f"тест не найден: {test}"})
-
-        if status == "fixed":
-            checked_fixed += 1
+    result = validate_audit_tree(tree, ROOT, node_id=args.id)
+    checked_fixed = result["checked_fixed"]
+    problems = result["problems"]
 
     if args.json:
         print(
             json.dumps(
-                {"checked_fixed": checked_fixed, "problems": problems},
+                result,
                 ensure_ascii=False,
                 indent=2,
             )

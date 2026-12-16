@@ -316,6 +316,9 @@ class OutboxTable(BaseTable):
     status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    retry_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    lease_token: Mapped[str | None] = mapped_column(Text)
 
 
 class ViewTable(BaseTable):
@@ -340,7 +343,8 @@ class PaymentTable(BaseTable):
     )
 
     invoice_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
-    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("Users.user_id"), nullable=False)
+    # Financial records outlive profile deletion and also exist before registration.
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     payment_type: Mapped[str] = mapped_column(Text, nullable=False)
     payload: Mapped[str] = mapped_column(Text, nullable=True, default="")
     amount: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -354,3 +358,36 @@ class PaymentTable(BaseTable):
     is_refunded: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sql_text("FALSE")
     )
+    credited_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    applied_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    anon_operation_completed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sql_text("FALSE")
+    )
+
+
+class BillingAccountTable(BaseTable):
+    __tablename__ = "BillingAccounts"
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
+    baseline_expires: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    subscription_plan: Mapped[int | None] = mapped_column(Integer)
+
+
+class PurchaseOrderTable(BaseTable):
+    __tablename__ = "PurchaseOrders"
+    payload: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    payment_type: Mapped[str] = mapped_column(Text, nullable=False)
+    plan_id: Mapped[int | None] = mapped_column(Integer)
+    amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(Text, nullable=False, default="XTR")
+    anon_step_token: Mapped[str | None] = mapped_column(Text)
+
+
+class AutoSubscriptionTable(BaseTable):
+    __tablename__ = "AutoSubscriptions"
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    charge_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    payload: Mapped[str] = mapped_column(Text, nullable=False)
+    amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=sql_text("TRUE"))

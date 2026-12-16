@@ -1,3 +1,5 @@
+import asyncio
+
 from aiogram import Router, F
 from aiogram.types import CallbackQuery
 
@@ -5,20 +7,21 @@ from store import Store
 from store.analytics import observe
 from telegram.user.keyboards.likes import likes_queue_keyboard
 from telegram.user.handlers.search import (
-    _build_contact_link,
     _send_match_messages,
     _has_active_subscription,
     _utc_day_start,
     FREE_VIEW_LIMIT_TOTAL,
 )
 from telegram.user.keyboards.search import limit_keyboard
-from config import MATCH_MESSAGE_EFFECT_ID, logger
+from config import logger
 from telegram.utilits.send_profile import format_text
 from telegram.utilits.anon_media import get_anonymous_media_path
 from telegram.utilits.send import _send_with_files
 from telegram.utilits.rich_profile import send_rich_profile
 from telegram.utilits.matching import register_swipe
 from telegram.utilits.metrics import track
+from telegram.utilits.rich_match import reveal_keyboard
+from telegram.utilits.contact_delivery import deliver_match_contacts, pending_reveal_matches
 
 router = Router()
 
@@ -120,6 +123,14 @@ async def _send_next_like(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "user:main_menu:matches")
 async def cb_matches(callback: CallbackQuery):
     await callback.answer()
+    # A match has left the likes queue, so its consent button needs a durable
+    # entry point even when both original Telegram notifications failed.
+    for match_id in await asyncio.to_thread(pending_reveal_matches, callback.from_user.id):
+        await callback.bot.send_message(
+            chat_id=callback.from_user.id,
+            text="У вас есть мэтч. Подтвердите раскрытие или проверьте доставку контакта.",
+            reply_markup=reveal_keyboard(match_id), protect_content=True,
+        )
     await _send_next_like(callback)
 
 
@@ -129,23 +140,23 @@ async def cb_like_from_likes(callback: CallbackQuery):
     viewer_id = callback.from_user.id
     viewer = Store.user.get_by_user_id(viewer_id)
     if not viewer:
-        await _send_next_like(callback)
         return
 
     parts = callback.data.split(":")
     try:
         target_user_id = int(parts[3])
     except (ValueError, IndexError):
-        await _send_next_like(callback)
         return
     impression_id = parts[4] if len(parts) > 4 else None
+    if not impression_id:
+        return
 
     target = Store.user.get_by_user_id(target_user_id)
     if not target:
-        await _send_next_like(callback)
         return
 
-    _, is_match, match_id = register_swipe(
+    created, is_match, match_id = await asyncio.to_thread(
+        register_swipe,
         viewer_id,
         target_user_id,
         target.profile_version,
@@ -154,6 +165,8 @@ async def cb_like_from_likes(callback: CallbackQuery):
         target_consent_version=target.consent_version,
         allow_stale_reverse=True,
     )
+    if not created:
+        return
     if is_match:
         await _send_match_messages(callback.bot, viewer_id, target_user_id, match_id)
 
@@ -166,23 +179,23 @@ async def cb_dislike_from_likes(callback: CallbackQuery):
     viewer_id = callback.from_user.id
     viewer = Store.user.get_by_user_id(viewer_id)
     if not viewer:
-        await _send_next_like(callback)
         return
 
     parts = callback.data.split(":")
     try:
         target_user_id = int(parts[3])
     except (ValueError, IndexError):
-        await _send_next_like(callback)
         return
     impression_id = parts[4] if len(parts) > 4 else None
+    if not impression_id:
+        return
 
     target = Store.user.get_by_user_id(target_user_id)
     if not target:
-        await _send_next_like(callback)
         return
 
-    register_swipe(
+    created, _, _ = await asyncio.to_thread(
+        register_swipe,
         viewer_id,
         target_user_id,
         target.profile_version,
@@ -190,6 +203,8 @@ async def cb_dislike_from_likes(callback: CallbackQuery):
         impression_id=impression_id,
         target_consent_version=target.consent_version,
     )
+    if not created:
+        return
 
     await _send_next_like(callback)
 
@@ -225,12 +240,6 @@ async def cb_match_reveal(callback: CallbackQuery):
         return
     both_confirmed, other_id = result
 
-    # Кнопку нужно убрать: повторный тап отправил бы контакт ещё раз
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-
     if not both_confirmed:
         await callback.message.answer(
             "Вы подтвердили раскрытие контакта. Ждём согласия второй стороны."
@@ -240,26 +249,21 @@ async def cb_match_reveal(callback: CallbackQuery):
                 other_id,
                 "Собеседник подтвердил раскрытие контакта. "
                 "Подтвердите и вы, чтобы получить контакт.",
+                reply_markup=reveal_keyboard(match_id),
+                protect_content=True,
             )
         except Exception:
             pass
         return
 
-    # Даже при повторном/параллельном update контакты уйдут только один раз
-    if not Store.match.claim_contact_send(match_id):
-        return
-
-    me = callback.from_user.id
-    sent = 0
-    for recipient_id, target_id in ((me, other_id), (other_id, me)):
+    delivered = await deliver_match_contacts(callback.bot, match_id)
+    if delivered:
         try:
-            link = await _build_contact_link(callback.bot, target_id)
-            await callback.bot.send_message(
-                recipient_id,
-                f"Контакт собеседника: {link}",
-                message_effect_id=MATCH_MESSAGE_EFFECT_ID,
-            )
-            sent += 1
-        except Exception as e:
-            logger.warning(f"[match] Не удалось отправить контакт {recipient_id}: {e}")
-    await observe("contacts" if sent == 2 else "contact_error", me, peer_id=other_id)
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+    else:
+        await callback.message.answer(
+            "Доставка контактов продолжается. Можно проверить повторно этой кнопкой.",
+            reply_markup=reveal_keyboard(match_id), protect_content=True,
+        )

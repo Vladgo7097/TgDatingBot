@@ -5,9 +5,20 @@ from aiogram.types import (
     InputRichBlockSectionHeading,
     InputRichMessage,
     RichMessageButton,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
 )
 
 from config import MATCH_MESSAGE_EFFECT_ID
+
+
+def reveal_keyboard(match_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="Подтвердить / проверить доставку контакта",
+            callback_data=f"user:match:reveal:{match_id}",
+        )
+    ]])
 
 
 async def send_rich_match(

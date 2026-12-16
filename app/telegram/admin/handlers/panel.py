@@ -48,6 +48,8 @@ def _is_super_admin(user_id: int) -> bool:
 
 @router.message(Command("admin"))
 async def admin_panel(message: Message):
+    if message.chat.type != "private":
+        return
     is_super = _is_super_admin(message.from_user.id)
     await safe_delete(message.bot, message.chat.id, _last_screen.get(message.chat.id))
     await safe_delete(message.bot, message.chat.id, message.message_id)

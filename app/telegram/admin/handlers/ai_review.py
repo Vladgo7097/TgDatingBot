@@ -32,7 +32,7 @@ async def cb_ai_ban(callback: CallbackQuery):
 
     enqueue_sync(user.user_id, "delete")
     Store.complaint.update(complaint_id, status=2)
-    log_admin_action(
+    await log_admin_action(
         callback.from_user.id,
         "ai_ban",
         user.user_id,
@@ -51,7 +51,7 @@ async def cb_ai_dismiss(callback: CallbackQuery):
     except ValueError:
         return
     Store.complaint.update(complaint_id, status=2)
-    log_admin_action(
+    await log_admin_action(
         callback.from_user.id, "ai_dismiss", None, f"complaint={complaint_id}"
     )
     await callback.message.answer(f"Жалоба #{complaint_id} отклонена.")

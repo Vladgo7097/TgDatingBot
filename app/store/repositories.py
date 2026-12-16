@@ -2,17 +2,20 @@
 import threading
 import time
 import uuid
+from collections import OrderedDict
+from functools import wraps
 from secrets import token_urlsafe
 from typing import Type, TypeVar, Generic, Optional, List, Dict, Any
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import and_, cast, func, or_, select, text, String
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 from sqlalchemy.engine import Engine
 
 from utilits.dt import utc_now
 from store.analytics import forget, record, touch
+from store.payment_logic import PaymentOperations
 
 from store.models import (
     AdminActionTable,
@@ -356,17 +359,28 @@ class DashboardStatsRepository:
         }
 
 
+def _cache_synchronized(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._cache_lock:
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
 class UsersRepository(Repository[UsersTable]):
     """Кэш анкет на 15 секунд: get_by_user_id вызывается почти в каждом хендлере."""
 
     _CACHE_TTL = 15.0
     _MISS_TTL = 2.0  # отсутствие пользователя кэшируем коротко
+    _MAX_CACHE = 4096
 
     def __init__(self, engine: Engine):
         super().__init__(engine, UsersTable)
-        self._cache: dict[int, tuple[float, Optional[UsersTable]]] = {}
+        self._cache: dict[int, tuple[float, Optional[UsersTable]]] = OrderedDict()
         self._id_to_user_id: dict[int, int] = {}
+        self._cache_lock = threading.RLock()
 
+    @_cache_synchronized
     def _user_id_by_id(self, id: int) -> int | None:
         if id in self._id_to_user_id:
             return self._id_to_user_id[id]
@@ -374,16 +388,17 @@ class UsersRepository(Repository[UsersTable]):
             user_id = s.query(UsersTable.user_id).filter(
                 UsersTable.id == id
             ).scalar()
-        if user_id:
-            self._id_to_user_id[id] = user_id
         return user_id
 
+    @_cache_synchronized
     def _invalidate_user(self, user_id: int | None, id: int | None = None) -> None:
         if user_id is None:
             self._cache.clear()
             self._id_to_user_id.clear()
             return
-        self._cache.pop(user_id, None)
+        old = self._cache.pop(user_id, None)
+        if old and old[1] is not None:
+            self._id_to_user_id.pop(old[1].id, None)
         if id is not None:
             self._id_to_user_id.pop(id, None)
 
@@ -392,8 +407,6 @@ class UsersRepository(Repository[UsersTable]):
             result = conn.execute(pg_insert(UsersTable).values(**fields).returning(UsersTable.id)).scalar_one()
             record(conn, "profile", fields["user_id"])
         user_id = fields.get("user_id")
-        if user_id is not None:
-            self._id_to_user_id[result] = user_id
         self._invalidate_user(user_id)
         return result
 
@@ -415,17 +428,20 @@ class UsersRepository(Repository[UsersTable]):
         self._invalidate_user(user_id, id)
         return True
 
+    @_cache_synchronized
     def get_by_user_ids(self, user_ids: list[int]) -> dict[int, UsersTable]:
         """Одним запросом достаёт всех кандидатов, минуя N+1."""
         if not user_ids:
             return {}
         now = time.monotonic()
+        self._prune_cache(now)
         result: dict[int, UsersTable] = {}
         missing: list[int] = []
         for user_id in user_ids:
             cached = self._cache.get(user_id)
             if cached and now - cached[0] < self._CACHE_TTL and cached[1] is not None:
                 result[user_id] = cached[1]
+                self._cache.move_to_end(user_id)
             else:
                 missing.append(user_id)
         if missing:
@@ -435,32 +451,39 @@ class UsersRepository(Repository[UsersTable]):
                 ).all()
             for user in rows:
                 result[user.user_id] = user
-                self._cache[user.user_id] = (now, user)
-                self._id_to_user_id[user.id] = user.user_id
+                self._remember(user.user_id, user, now)
         return result
 
+    def _prune_cache(self, now):
+        for user_id, (at, user) in list(self._cache.items()):
+            if now - at >= (self._CACHE_TTL if user is not None else self._MISS_TTL):
+                self._invalidate_user(user_id)
+
+    def _remember(self, user_id, user, now):
+        self._invalidate_user(user_id)
+        while len(self._cache) >= self._MAX_CACHE:
+            self._invalidate_user(next(iter(self._cache)))
+        self._cache[user_id] = (now, user)
+        if user is not None:
+            self._id_to_user_id[user.id] = user_id
+
+    @_cache_synchronized
     def get_by_user_id(self, user_id: int) -> Optional[UsersTable]:
         """Находит пользователя по telegram user_id, кэшируя результат."""
         cached = self._cache.get(user_id)
         now = time.monotonic()
+        self._prune_cache(now)
         if cached is not None:
             ttl = self._CACHE_TTL if cached[1] is not None else self._MISS_TTL
             if now - cached[0] < ttl:
+                self._cache.move_to_end(user_id)
                 return cached[1]
-            # Запись истекла — убираем и отображение id -> user_id, иначе оно копится
-            self._id_to_user_id = {
-                key: value
-                for key, value in self._id_to_user_id.items()
-                if value != user_id
-            }
 
         with Session(self.engine) as s:
             user = s.query(UsersTable).filter(
                 UsersTable.user_id == user_id
             ).first()
-        if user:
-            self._id_to_user_id[user.id] = user_id
-        self._cache[user_id] = (now, user)
+        self._remember(user_id, user, now)
         return user
 
 class AdminRepository(Repository[AdminTable]):
@@ -751,14 +774,11 @@ class ComplaintsRepository(Repository[ComplaintTable]):
             )
 
     def mark_ai_processing(self, complaint_id: int) -> bool:
-        with Session(self.engine) as s:
-            row = s.get(ComplaintTable, complaint_id)
-            if not row or row.ai_status != "pending":
-                return False
-            row.ai_status = "processing"
-            row.ai_attempts = (row.ai_attempts or 0) + 1
-            s.commit()
-            return True
+        with self.engine.begin() as conn:
+            return conn.execute(ComplaintTable.__table__.update().where(
+                ComplaintTable.id == complaint_id, ComplaintTable.ai_status == "pending",
+            ).values(ai_status="processing", ai_attempts=ComplaintTable.ai_attempts + 1)
+                .returning(ComplaintTable.id)).first() is not None
 
     def save_ai_result(self, complaint_id: int, verdict: str, reason: str) -> None:
         with Session(self.engine) as s:
@@ -815,6 +835,7 @@ class SwipesRepository(Repository[SwipeTable]):
     ) -> List[SwipeTable]:
         """Входящие лайки одним запросом: без мэтчей, блокировок и выключенных анкет."""
         with Session(self.engine) as s:
+            outgoing = aliased(SwipeTable)
             return (
                 s.query(SwipeTable)
                 .join(UsersTable, UsersTable.user_id == SwipeTable.user_id)
@@ -867,6 +888,12 @@ class SwipesRepository(Repository[SwipeTable]):
                     ),
                 )
                 .filter(PersistentBlockTable.id.is_(None))
+                .filter(~select(outgoing.id).where(
+                    outgoing.user_id == user_id,
+                    outgoing.target_user_id == SwipeTable.user_id,
+                    func.coalesce(outgoing.target_consent_version, outgoing.target_version, 1)
+                    == func.coalesce(UsersTable.consent_version, 1),
+                ).exists())
                 .order_by(SwipeTable.created_at.desc())
                 .limit(limit)
                 .all()
@@ -1076,28 +1103,26 @@ class BlockRepository(Repository[BlockTable]):
             conn.execute(stmt)
 
     def block(self, user_id: int, blocked_user_id: int) -> bool:
-        if self.is_blocked(user_id, blocked_user_id):
+        if user_id == blocked_user_id:
             return False
-        self.create(user_id=user_id, blocked_user_id=blocked_user_id)
-        self._persist(user_id, blocked_user_id)
-        return True
+        with self.engine.begin() as conn:
+            inserted = conn.execute(pg_insert(PersistentBlockTable).values(
+                user_id=user_id, blocked_user_id=blocked_user_id,
+            ).on_conflict_do_nothing().returning(PersistentBlockTable.id)).first()
+            conn.execute(pg_insert(BlockTable).values(
+                user_id=user_id, blocked_user_id=blocked_user_id,
+            ).on_conflict_do_nothing())
+            return inserted is not None
 
     def unblock(self, user_id: int, blocked_user_id: int) -> bool:
-        active = self.list(
-            user_id=user_id, blocked_user_id=blocked_user_id, limit=10
-        )
-        for row in active:
-            self.delete(row.id)
-
-        with Session(self.engine) as s:
-            persistent = s.query(PersistentBlockTable).filter(
-                PersistentBlockTable.user_id == user_id,
-                PersistentBlockTable.blocked_user_id == blocked_user_id,
-            ).all()
-            for row in persistent:
-                s.delete(row)
-            s.commit()
-        return bool(active or persistent)
+        with self.engine.begin() as conn:
+            active = conn.execute(BlockTable.__table__.delete().where(
+                BlockTable.user_id == user_id, BlockTable.blocked_user_id == blocked_user_id,
+            )).rowcount
+            persistent = conn.execute(PersistentBlockTable.__table__.delete().where(
+                PersistentBlockTable.user_id == user_id, PersistentBlockTable.blocked_user_id == blocked_user_id,
+            )).rowcount
+            return bool(active or persistent)
 
     def delete_active_for_user(self, user_id: int) -> None:
         """Удалить только строки с FK перед удалением пользователя."""
@@ -1145,8 +1170,10 @@ class BlockRepository(Repository[BlockTable]):
         return persistent
 
     def blocked_by_user(self, user_id: int) -> set[int]:
-        active = {row.blocked_user_id for row in self.list(user_id=user_id, limit=10000)}
-        return active | self._persistent_pairs(user_id)
+        with Session(self.engine) as s:
+            active = s.scalars(select(BlockTable.blocked_user_id).where(BlockTable.user_id == user_id))
+            persistent = s.scalars(select(PersistentBlockTable.blocked_user_id).where(PersistentBlockTable.user_id == user_id))
+            return set(active) | set(persistent)
 
     def related_ids(self, user_id: int) -> set[int]:
         # Только ID, без загрузки ORM-объектов — используется в поиске на каждый запрос
@@ -1267,9 +1294,23 @@ class OutboxRepository(Repository[OutboxTable]):
 
     def claim_batch(self, limit: int = 20) -> List[OutboxTable]:
         with Session(self.engine, expire_on_commit=False) as s:
+            now = utc_now()
+            s.query(OutboxTable).filter(
+                OutboxTable.status == "processing",
+                or_(OutboxTable.lease_until.is_(None), OutboxTable.lease_until <= now),
+            ).update({"status": "pending", "lease_until": None, "lease_token": None}, synchronize_session=False)
+            earlier = aliased(OutboxTable)
             rows = (
                 s.query(OutboxTable)
-                .filter(OutboxTable.status == "pending")
+                .filter(OutboxTable.status.in_(("pending", "failed")),
+                        or_(OutboxTable.retry_at.is_(None), OutboxTable.retry_at <= now))
+                # At most one unfinished event for an entity, in commit order.
+                .filter(~select(earlier.id).where(
+                    earlier.entity_type == OutboxTable.entity_type,
+                    earlier.entity_id == OutboxTable.entity_id,
+                    earlier.id < OutboxTable.id,
+                    earlier.status.in_(("pending", "processing", "failed")),
+                ).exists())
                 .order_by(OutboxTable.id)
                 .limit(limit)
                 .with_for_update(skip_locked=True)
@@ -1277,29 +1318,46 @@ class OutboxRepository(Repository[OutboxTable]):
             )
             for row in rows:
                 row.status = "processing"
+                row.lease_until = now + timedelta(minutes=5)
+                row.lease_token = uuid.uuid4().hex
+                # Replay current desired state; an old delete cannot delete a recreated profile.
+                if row.entity_type == "user":
+                    exists = s.scalar(select(UsersTable.id).where(UsersTable.user_id == row.entity_id))
+                    row.operation = "index" if exists is not None else "delete"
             s.commit()
             return rows
 
-    def mark_done(self, event_id: int) -> None:
-        self.update(event_id, status="done")
-
-    def mark_failed(self, event_id: int, error: str) -> None:
+    def mark_done(self, event_id: int, lease_token: str | None = None) -> None:
         with Session(self.engine) as s:
-            row = s.get(OutboxTable, event_id)
-            if not row:
+            query = s.query(OutboxTable).filter(OutboxTable.id == event_id, OutboxTable.status == "processing")
+            if lease_token is not None:
+                query = query.filter(OutboxTable.lease_token == lease_token)
+            query.update({"status": "done", "lease_until": None, "lease_token": None}, synchronize_session=False)
+            s.commit()
+
+    def mark_failed(self, event_id: int, error: str, lease_token: str | None = None) -> None:
+        with Session(self.engine) as s:
+            row = s.scalar(select(OutboxTable).where(OutboxTable.id == event_id).with_for_update())
+            if not row or row.status != "processing" or (lease_token is not None and row.lease_token != lease_token):
                 return
             row.attempts = (row.attempts or 0) + 1
             row.last_error = error[:1000]
-            row.status = "failed" if row.attempts >= 5 else "pending"
+            row.status = "pending"
+            row.retry_at = utc_now() + timedelta(seconds=min(300, 2 ** min(row.attempts, 9)))
+            row.lease_until = None
+            row.lease_token = None
             s.commit()
 
     def reset_stale(self) -> None:
         with Session(self.engine) as s:
             rows = s.query(OutboxTable).filter(
-                OutboxTable.status == "processing"
+                OutboxTable.status == "processing",
+                or_(OutboxTable.lease_until.is_(None), OutboxTable.lease_until <= utc_now()),
             ).all()
             for row in rows:
                 row.status = "pending"
+                row.lease_until = None
+                row.lease_token = None
             s.commit()
 
 
@@ -1400,7 +1458,7 @@ class ViewsRepository(Repository[ViewTable]):
             return int(count or 0)
 
 
-class PaymentsRepository(Repository[PaymentTable]):
+class PaymentsRepository(PaymentOperations, Repository[PaymentTable]):
     def __init__(self, engine: Engine):
         super().__init__(engine, PaymentTable)
 
@@ -1413,60 +1471,3 @@ class PaymentsRepository(Repository[PaymentTable]):
             return s.query(PaymentTable).filter(
                 PaymentTable.charge_id == charge_id
             ).first()
-
-    def register_stars(
-        self,
-        *,
-        user_id: int,
-        charge_id: str,
-        payment_type: str,
-        payload: str,
-        amount: int,
-        currency: str,
-        plan_id: int | None,
-    ) -> bool:
-        """Атомарно записать Stars-платёж. False — платёж уже обработан."""
-        invoice_id = (uuid.uuid4().int % (2**63 - 1)) or 1
-        stmt = (
-            pg_insert(PaymentTable)
-            .values(
-                invoice_id=invoice_id,
-                user_id=user_id,
-                payment_type=payment_type,
-                payload=payload,
-                amount=amount,
-                currency=currency,
-                plan_id=plan_id,
-                status=1,
-                is_applied=True,
-                charge_id=charge_id,
-            )
-            .on_conflict_do_nothing(index_elements=["charge_id"])
-            .returning(PaymentTable.id)
-        )
-        with self.engine.begin() as conn:
-            payment_id = conn.execute(stmt).scalar_one_or_none()
-            if payment_id is None:
-                return False
-            if currency == "XTR":
-                record(conn, "purchase", user_id, amount=amount, source=payment_type)
-            return True
-
-    def mark_refunded(self, id: int) -> None:
-        with self.engine.begin() as conn:
-            row = conn.execute(PaymentTable.__table__.update().where(
-                PaymentTable.id == id, PaymentTable.is_refunded.is_(False), PaymentTable.status == 1,
-            ).values(status=2, is_refunded=True).returning(
-                PaymentTable.user_id, PaymentTable.amount, PaymentTable.currency,
-            )).first()
-            if row and row.currency == "XTR":
-                record(conn, "refund", row.user_id, amount=row.amount)
-
-    def latest_refundable(self, user_id: int):
-        payments = self.list(
-            user_id=user_id, status=1, is_refunded=False, limit=1000
-        )
-        return next(
-            (payment for payment in reversed(payments) if payment.charge_id),
-            None,
-        )

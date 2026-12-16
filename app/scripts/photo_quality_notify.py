@@ -15,9 +15,11 @@
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from collections import Counter
+from pathlib import Path
 
 # Скрипт запускается и как `python scripts/...`, и как `python -m scripts....`
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -190,7 +192,7 @@ def mark_notified(user_id: int) -> None:
         )
 
 
-async def send_notices(user_ids: list[int]) -> dict[str, int]:
+async def send_notices(user_ids: list[int]) -> dict:
     from aiogram import Bot
     from aiogram.exceptions import (
         TelegramForbiddenError,
@@ -203,7 +205,7 @@ async def send_notices(user_ids: list[int]) -> dict[str, int]:
             [InlineKeyboardButton(text=NOTICE_BUTTON, callback_data=NOTICE_CALLBACK)]
         ]
     )
-    stats = {"sent": 0, "blocked": 0, "failed": 0}
+    stats = {"sent": 0, "blocked": 0, "failed": 0, "failed_user_ids": []}
     bot = Bot(token=BOT_TOKEN)
     try:
         for user_id in user_ids:
@@ -226,11 +228,13 @@ async def send_notices(user_ids: list[int]) -> dict[str, int]:
                     )
                 except Exception:
                     stats["failed"] += 1
+                    stats["failed_user_ids"].append(user_id)
                 else:
                     stats["sent"] += 1
                     mark_notified(user_id)
             except Exception:
                 stats["failed"] += 1
+                stats["failed_user_ids"].append(user_id)
             else:
                 stats["sent"] += 1
                 mark_notified(user_id)
@@ -244,6 +248,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("audit", "send"), default="audit")
     parser.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD)
+    parser.add_argument(
+        "--report", type=Path,
+        default=Path(APP_DIR) / "log" / "photo_quality_notify_report.json",
+        help="JSON-отчёт отправки; повтор команды выбирает только неуведомлённых",
+    )
     parser.add_argument(
         "--limit",
         type=int,
@@ -280,7 +289,14 @@ def main() -> int:
     print(
         "sent={sent} blocked={blocked} failed={failed}".format(**stats)
     )
-    return 0
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(
+        json.dumps({"threshold": args.threshold, "pending": pending, **stats}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"report={args.report}")
+    # Failed recipients are deliberately not marked, so a rerun retries them.
+    return 1 if stats["failed"] else 0
 
 
 if __name__ == "__main__":

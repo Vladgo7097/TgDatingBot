@@ -18,6 +18,6 @@ RUN pip install -r requirements.txt \
 COPY . .
 
 # config.json исключён из образа; создаём шаблон без секретов
-RUN test -f config.json || cp config.example.json config.json
+RUN cp config.example.json config.json
 
 CMD ["xvfb-run", "-a", "python", "main.py"]

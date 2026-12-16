@@ -21,7 +21,8 @@ import config
 from config import FREE_VIEW_LIMIT, MATCH_MESSAGE_EFFECT_ID, logger
 from telegram.utilits.matching import register_swipe
 from telegram.utilits.metrics import track
-from telegram.utilits.rich_match import send_rich_match
+from telegram.utilits.rich_match import send_rich_match, reveal_keyboard
+from telegram.utilits.contact_delivery import deliver_match_contacts
 from telegram.utilits.rich_profile import send_rich_profile
 
 router = Router()
@@ -78,9 +79,15 @@ async def _send_match_messages(
                         recipient_id,
                         "У вас мэтч! Подтвердите раскрытие контакта, чтобы начать общение.",
                         message_effect_id=MATCH_MESSAGE_EFFECT_ID,
+                        reply_markup=reveal_keyboard(match_id),
+                        protect_content=True,
                     )
                 except Exception:
                     pass
+        return
+
+    if match_id:
+        await deliver_match_contacts(bot, match_id)
         return
 
     user_link = await _build_contact_link(bot, user_id)
@@ -96,6 +103,7 @@ async def _send_match_messages(
                     recipient_id,
                     f"У вас мэтч! Можно знакомиться: {link}",
                     message_effect_id=MATCH_MESSAGE_EFFECT_ID,
+                    protect_content=True,
                 )
             except Exception:
                 continue

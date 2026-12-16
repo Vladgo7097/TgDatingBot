@@ -63,10 +63,10 @@ async def _send_rich_or_fallback(target, markdown: str, html_text: str, reply_ma
         return await target.bot(SendRichMessage(
             chat_id=target.chat.id,
             rich_message={'markdown': markdown},
-            reply_markup=reply_markup,
+            reply_markup=reply_markup, protect_content=True,
         ))
     except TelegramBadRequest:
-        return await target.answer(html_text, parse_mode='HTML', reply_markup=reply_markup)
+        return await target.answer(html_text, parse_mode='HTML', reply_markup=reply_markup, protect_content=True)
 
 def _summary(participant, user):
     account = f"@{participant.username}" if participant.username else f"ID {participant.user_id}"
@@ -324,6 +324,8 @@ async def participants_noop(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("admin:panel:participants:user:"))
 async def participant_detail(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
+    if callback.message.chat.type != "private":
+        return
     user_id = int(callback.data.rsplit(":", 1)[-1])
     row = Store.start.get_participant(user_id)
     if not row:
@@ -334,7 +336,7 @@ async def participant_detail(callback: CallbackQuery, state: FSMContext):
     for message_id in data.get("participants_detail_ids", []):
         await safe_delete(callback.bot, callback.message.chat.id, message_id)
     extra_ids: list[int] = []
-    chat_id = callback.message.chat.id
+    chat_id = callback.from_user.id
 
     participant, user = row
     username = f"@{participant.username}" if participant.username else "без username"
@@ -454,10 +456,12 @@ async def _fallback_card(bot, chat_id, sections, paths, buttons):
             break
 
     text = '\n\n'.join(f'{title}\n{body}' for title, body in sections)
-    for start in range(0, len(text), 4000):
-        last = start + 4000 >= len(text)
+    from telegram.utilits.send import _text_chunks
+    chunks = _text_chunks(text)
+    for index, chunk in enumerate(chunks):
+        last = index == len(chunks) - 1
         message = await bot.send_message(
-            chat_id=chat_id, text=text[start:start + 4000], parse_mode=None,
+            chat_id=chat_id, text=chunk, parse_mode=None,
             reply_markup=buttons if last else None, protect_content=True,
         )
         if not last:
