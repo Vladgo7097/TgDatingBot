@@ -1,11 +1,14 @@
 import asyncio
 from types import SimpleNamespace
+from datetime import timedelta
+from sqlalchemy import delete
 
 import config
 from store import Store
 from telegram.user.handlers.profile import delete_user_data
 from telegram.user.handlers.subscription import successful_payment
 from utilits.dt import utc_now
+from store.models import AutoSubscriptionTable, BillingAccountTable, PaymentTable, PurchaseOrderTable
 
 UID = 777777782
 CHARGE = "stars_charge_test_001"
@@ -38,11 +41,18 @@ async def _state():
 
 
 def _setup():
+    _clear_billing()
     Store.user.create(
         user_id=UID, name="Платёж", age=30, city="X", sex=False, text="t",
         is_approved=True, moderation_status="approved", is_enabled=True,
         profile_version=1, consent_version=1, expire_subscription_date=utc_now(),
     )
+
+
+def _clear_billing():
+    with Store.engine.begin() as conn:
+        for model in (PaymentTable, AutoSubscriptionTable, PurchaseOrderTable, BillingAccountTable):
+            conn.execute(delete(model).where(model.user_id == UID))
 
 
 def test_charge_processed_once():
@@ -52,6 +62,7 @@ def test_charge_processed_once():
         state = asyncio.run(_state())
         asyncio.run(successful_payment(_message(CHARGE, price), state))
         first = Store.user.get_by_user_id(UID).expire_subscription_date
+        assert first > utc_now() + timedelta(days=29)
 
         asyncio.run(successful_payment(_message(CHARGE, price), state))
         second = Store.user.get_by_user_id(UID).expire_subscription_date
@@ -60,6 +71,7 @@ def test_charge_processed_once():
         assert len(Store.payment.list(charge_id=CHARGE)) == 1
     finally:
         delete_user_data(UID)
+        _clear_billing()
 
 
 def test_wrong_amount_does_not_activate():
@@ -75,6 +87,7 @@ def test_wrong_amount_does_not_activate():
         assert Store.user.get_by_user_id(UID).expire_subscription_date <= utc_now()
     finally:
         delete_user_data(UID)
+        _clear_billing()
 
 
 def test_wrong_currency_does_not_activate():
@@ -89,3 +102,4 @@ def test_wrong_currency_does_not_activate():
         assert Store.payment.list(charge_id="stars_charge_test_003") == []
     finally:
         delete_user_data(UID)
+        _clear_billing()

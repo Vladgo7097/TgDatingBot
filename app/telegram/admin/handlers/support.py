@@ -127,6 +127,8 @@ async def cb_panel_profile_complaints(callback: CallbackQuery):
 
 @router.message(F.reply_to_message)
 async def st_admin_reply(message: Message, state: FSMContext):
+    if message.chat.type != "private" or message.chat.id != message.from_user.id:
+        raise SkipHandler
     # В FSM (причина отказа / сообщение заблокированному) reply не должен
     # перехватываться: иначе текст уйдёт жалобщику, а FSM останется висеть.
     if await state.get_state():
@@ -170,7 +172,7 @@ async def cb_complaint_ban(callback: CallbackQuery, state: FSMContext):
 
     Store.user.update(target.id, is_enabled=False, is_approved=False, moderation_status="rejected")
     Store.match.deactivate_for_user(target.user_id)
-    log_admin_action(
+    await log_admin_action(
         callback.from_user.id, "ban_profile", target.user_id, f"complaint={complaint.id}"
     )
     updated = Store.user.get_by_user_id(target.user_id)

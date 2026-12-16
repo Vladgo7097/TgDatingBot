@@ -16,11 +16,11 @@ jobs:
 
       - name: Check server state
         run: |
-          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o ConnectTimeout=30 root@77.90.2.105 '
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o ConnectTimeout=30 root@77.90.2.105 "bash -se" <<'REMOTE'
             echo "=== UPTIME ==="; uptime
             echo "=== DOCKER ==="; docker ps --format "{{.Names}} {{.Status}}"
             echo "=== APP LOGS ==="; docker logs app --tail 60 2>&1
-            echo "=== APP ENV ==="; docker exec app sh -c "echo ENABLED=$DEEPSEEK_ENABLED PROXY=$DEEPSEEK_PROXY DISPLAY=$DISPLAY; which xdpyinfo; which python"
+            echo "=== APP ENV ==="; docker exec app sh -c 'echo "ENABLED=$DEEPSEEK_ENABLED PROXY=$DEEPSEEK_PROXY DISPLAY=$DISPLAY"; command -v xdpyinfo; command -v python'
             echo "=== SSH ==="; systemctl is-active ssh || true
             echo "=== MEMORY ==="; free -h
-          '
+          REMOTE

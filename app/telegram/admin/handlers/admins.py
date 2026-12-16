@@ -80,7 +80,7 @@ async def cmd_set_admin_level(message: Message):
     else:
         Store.admin.create(user_id=user_id, level=level)
     await set_admin_commands(message.bot, user_id)
-    log_admin_action(
+    await log_admin_action(
         message.from_user.id, "set_admin_level", user_id, f"level={level}"
     )
     await message.answer("Уровень администратора обновлен")
@@ -121,7 +121,7 @@ async def cmd_set_price(message: Message):
         data["subscription_price_30_days"] = price_stars
         config.SUBSCRIPTION_PRICE_30_DAYS = price_stars
     config_path.write_text(json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8")
-    log_admin_action(
+    await log_admin_action(
         message.from_user.id, "set_price", None, f"plan={plan_id},stars={price_stars}"
     )
     await message.answer(f"Цена подписки {plan_id} дня обновлена до {price_stars} ⭐.")
@@ -160,24 +160,23 @@ async def cmd_refund(message: Message):
         await message.answer("user_id должен быть числом")
         return
 
-    user = Store.user.get_by_user_id(user_id)
-    payment = Store.payment.latest_refundable(user_id)
-    if not user or not payment:
+    payment = await asyncio.to_thread(Store.payment.latest_refundable, user_id)
+    if not payment:
         await message.answer("У пользователя нет невозвращённого платежа Stars.")
         return
 
     try:
         ok = await message.bot.refund_star_payment(user_id, payment.charge_id)
     except Exception as e:
-        await message.answer(f"Не удалось вернуть Stars: {e}")
-        return
+        if "already refunded" in str(e).lower() or "CHARGE_ALREADY_REFUNDED" in str(e):
+            ok = True
+        else:
+            await message.answer(f"Не удалось вернуть Stars: {e}")
+            return
 
     if ok:
-        Store.payment.mark_refunded(payment.id)
-        if payment.payment_type == "anon":
-            # Возвращённая анонимная публикация больше не даёт права
-            Store.anon_access.revoke(user_id)
-        log_admin_action(
+        await asyncio.to_thread(Store.payment.mark_refunded, payment.id)
+        await log_admin_action(
             message.from_user.id,
             "refund",
             user_id,
@@ -185,30 +184,14 @@ async def cmd_refund(message: Message):
         )
         if payment.payment_type == "sub_auto":
             try:
-                await message.bot.edit_user_star_subscription(
-                    user_id, payment.charge_id, True
-                )
+                for charge_id in await asyncio.to_thread(Store.payment.active_subscription_ids, user_id, payment.payload):
+                    if await message.bot.edit_user_star_subscription(user_id, charge_id, True):
+                        await asyncio.to_thread(Store.payment.mark_subscription_cancelled, user_id, charge_id)
             except Exception:
                 pass
         was_subscription = payment.payment_type in ("sub", "sub_auto")
-        update_fields = {}
-        if payment.payment_type == "anon":
-            # Право отозвано — анкета не должна оставаться анонимной бесплатно
-            update_fields["is_anonymous"] = False
-        if was_subscription:
-            update_fields.update(
-                expire_subscription_date=utc_now(),
-                subscription_plan=None,
-            )
-        if user.last_star_charge_id == payment.charge_id:
-            update_fields.update(
-                last_star_charge_id=None,
-                last_star_payment_type=None,
-            )
-        if update_fields:
-            Store.user.update(user.id, **update_fields)
         await message.answer(
-            "Stars возвращены, подписка деактивирована."
+            "Stars возвращены, доступ пересчитан по оставшимся покупкам."
             if was_subscription
             else "Stars возвращены."
         )
@@ -230,29 +213,22 @@ async def cmd_cancel_sub(message: Message):
     except ValueError:
         await message.answer("user_id должен быть числом")
         return
-    user = Store.user.get_by_user_id(user_id)
-    if (
-        not user
-        or not user.last_star_charge_id
-        or user.last_star_payment_type not in ("sub", "sub_auto")
-    ):
+    charge_ids = await asyncio.to_thread(Store.payment.active_subscription_charge_ids, user_id)
+    if not charge_ids:
         await message.answer("У пользователя нет активной Stars-подписки.")
         return
     try:
-        ok = await message.bot.edit_user_star_subscription(
-            user_id, user.last_star_charge_id, True
-        )
+        ok = True
+        for charge_id in charge_ids:
+            cancelled = await message.bot.edit_user_star_subscription(user_id, charge_id, True)
+            if cancelled:
+                await asyncio.to_thread(Store.payment.mark_subscription_cancelled, user_id, charge_id)
+            ok = ok and bool(cancelled)
     except Exception as e:
         await message.answer(f"Не удалось отменить подписку: {e}")
         return
     if ok:
-        Store.user.update(
-            user.id,
-            expire_subscription_date=utc_now(),
-            subscription_plan=None,
-            last_star_payment_type=None,
-        )
-        log_admin_action(message.from_user.id, "cancel_sub", user_id)
+        await log_admin_action(message.from_user.id, "cancel_sub", user_id)
     await message.answer("Подписка отменена." if ok else "Telegram не подтвердил отмену.")
 
 
@@ -296,7 +272,7 @@ async def st_add_admin_contact(message: Message, state: FSMContext):
         Store.admin.create(user_id=user_id, level=1)
 
     await set_admin_commands(message.bot, user_id)
-    log_admin_action(message.from_user.id, "add_admin", user_id)
+    await log_admin_action(message.from_user.id, "add_admin", user_id)
     await state.clear()
     await message.answer("Администратор добавлен")
 
@@ -322,6 +298,6 @@ async def st_remove_admin_contact(message: Message, state: FSMContext):
 
     Store.admin.delete(admins[0].id)
     await set_admin_commands(message.bot, user_id, remove=True)
-    log_admin_action(message.from_user.id, "remove_admin", user_id)
+    await log_admin_action(message.from_user.id, "remove_admin", user_id)
     await state.clear()
     await message.answer("Администратор удален")

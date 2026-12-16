@@ -22,12 +22,13 @@ from utilits.dt import utc_now
 @pytest.fixture
 def db(monkeypatch):
     with Store.engine.connect() as conn:
-        for name in ('Cities', 'Users'):
+        for name in ('Cities', 'Users', 'Media', 'Outbox'):
             conn.execute(text(f'CREATE TEMP TABLE "{name}" (LIKE public."{name}" INCLUDING ALL) ON COMMIT DROP'))
             conn.execute(text(f'CREATE TEMP SEQUENCE seq_{name}'))
             conn.execute(text(f'''ALTER TABLE pg_temp."{name}" ALTER COLUMN id SET DEFAULT nextval('seq_{name}')'''))
         monkeypatch.setattr(Store._get(), 'city', CityRepository(conn))
         monkeypatch.setattr(Store._get(), 'user', UsersRepository(conn))
+        monkeypatch.setattr(Store._get(), 'engine', conn)
         monkeypatch.setattr(Store.media, 'list', lambda **kwargs: [])
         yield conn
         conn.rollback()

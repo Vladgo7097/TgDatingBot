@@ -73,3 +73,21 @@ def test_incoming_likes_hide_persistently_blocked_user():
         delete_user_data(A)
         delete_user_data(B)
         Store.block.unblock(A, B)
+
+
+def test_mutual_blocks_are_independent_and_listing_is_outgoing():
+    try:
+        make(A)
+        make(B)
+        assert Store.block.block(A, B)
+        assert A not in Store.block.blocked_by_user(B)
+        assert Store.block.block(B, A)
+        assert Store.block.unblock(A, B)
+        assert Store.block.is_blocked(A, B)
+        assert A in Store.block.blocked_by_user(B)
+        assert B not in Store.block.blocked_by_user(A)
+    finally:
+        Store.block.unblock(A, B)
+        Store.block.unblock(B, A)
+        delete_user_data(A)
+        delete_user_data(B)

@@ -58,6 +58,7 @@ class Store:
         self.view = ViewsRepository(self.engine)
         self.city = CityRepository(self.engine)
         self.payment = PaymentsRepository(self.engine)
+        self.payment.invalidate_user = self.user._invalidate_user
         self.outbox = OutboxRepository(self.engine)
         self.block = BlockRepository(self.engine)
         self.metrics = MetricsRepository(self.engine)
@@ -81,6 +82,7 @@ class Store:
         self._ensure_version_columns()
         self._ensure_find_sex_column()
         self._ensure_payment_columns()
+        self._ensure_billing_schema()
         self._ensure_match_columns()
         self._ensure_complaint_columns()
         self._ensure_unique_indexes()
@@ -189,6 +191,43 @@ class Store:
                     "END $$;"
                 )
             )
+
+    def _ensure_billing_schema(self) -> None:
+        """Idempotent migration: preserve legacy access and every financial record."""
+        with self.engine.begin() as conn:
+            conn.execute(text('ALTER TABLE "Payments" ADD COLUMN IF NOT EXISTS credited_days INTEGER NOT NULL DEFAULT 0'))
+            conn.execute(text('ALTER TABLE "Payments" ADD COLUMN IF NOT EXISTS applied_at TIMESTAMP'))
+            conn.execute(text('ALTER TABLE "Payments" ADD COLUMN IF NOT EXISTS anon_operation_completed BOOLEAN NOT NULL DEFAULT FALSE'))
+            conn.execute(text('ALTER TABLE "PurchaseOrders" ADD COLUMN IF NOT EXISTS anon_step_token TEXT'))
+            # Resolve actual FK names rather than assuming PostgreSQL's default name.
+            for fk in inspect(conn).get_foreign_keys("Payments"):
+                if fk["referred_table"] == "Users" and "user_id" in fk["constrained_columns"]:
+                    name = conn.dialect.identifier_preparer.quote(fk["name"])
+                    conn.execute(text(f'ALTER TABLE "Payments" DROP CONSTRAINT {name}'))
+            conn.execute(text('ALTER TABLE "Outbox" ADD COLUMN IF NOT EXISTS lease_until TIMESTAMP'))
+            conn.execute(text('ALTER TABLE "Outbox" ADD COLUMN IF NOT EXISTS retry_at TIMESTAMP'))
+            conn.execute(text('ALTER TABLE "Outbox" ADD COLUMN IF NOT EXISTS lease_token TEXT'))
+            conn.execute(text('''INSERT INTO "BillingAccounts" (user_id, baseline_expires, expires_at, subscription_plan)
+                SELECT user_id, expire_subscription_date, expire_subscription_date, subscription_plan FROM "Users"
+                ON CONFLICT (user_id) DO NOTHING'''))
+            # An old anon/one-off purchase may have overwritten Users.last_star_*.
+            conn.execute(text('''INSERT INTO "AutoSubscriptions" (user_id, charge_id, payload, amount, active)
+                SELECT DISTINCT ON (user_id, payload) user_id, charge_id, COALESCE(payload, ''), amount, TRUE
+                FROM "Payments" WHERE payment_type = 'sub_auto' AND status = 1
+                    AND is_refunded = FALSE AND charge_id IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM "AutoSubscriptions" a
+                        WHERE a.user_id = "Payments".user_id AND a.payload = COALESCE("Payments".payload, ''))
+                ORDER BY user_id, payload, id
+                ON CONFLICT (charge_id) DO NOTHING'''))
+            conn.execute(text('''INSERT INTO "AutoSubscriptions" (user_id, charge_id, payload, amount, active)
+                SELECT user_id, last_star_charge_id, 'legacy:' || user_id::text, 0, TRUE FROM "Users"
+                WHERE last_star_payment_type = 'sub_auto' AND last_star_charge_id IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM "AutoSubscriptions" a WHERE a.user_id = "Users".user_id)
+                ON CONFLICT (charge_id) DO NOTHING'''))
+            conn.execute(text('''INSERT INTO "PurchaseOrders" (payload, user_id, payment_type, plan_id, amount, currency)
+                SELECT DISTINCT ON (payload) payload, user_id, payment_type, COALESCE(plan_id, 30), amount, currency
+                FROM "Payments" WHERE payment_type = 'sub_auto' AND payload IS NOT NULL AND payload <> ''
+                ORDER BY payload, id ON CONFLICT (payload) DO NOTHING'''))
 
     def _ensure_impression_columns(self) -> None:
         with self.engine.begin() as conn:

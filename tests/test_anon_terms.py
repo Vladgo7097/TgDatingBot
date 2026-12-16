@@ -85,7 +85,8 @@ def test_switch_open_to_anonymous_with_entitlement(monkeypatch):
             return self.state
 
         async def get_data(self):
-            return {"edit_mode": True, "edit_field": "publish_type"}
+            return {"edit_mode": True, "edit_field": "publish_type",
+                    "step_token": "current", "step_state": self.state}
 
         async def clear(self):
             self.cleared = True
@@ -103,7 +104,7 @@ def test_switch_open_to_anonymous_with_entitlement(monkeypatch):
         )
         Store.anon_access.grant(UID, "charge_switch")
         update = SimpleNamespace(
-            data="user:createprofile:anon_accept",
+            data="user:createprofile:anon_accept:current",
             from_user=SimpleNamespace(id=UID),
             answer=noop,
             message=SimpleNamespace(edit_reply_markup=noop, answer=noop),
@@ -134,21 +135,25 @@ def test_owner_anon_publication_is_free(monkeypatch):
         calls["message"] += 1
 
     class State:
+        def __init__(self):
+            self.state = "ProfileStates:waiting_anon_terms"
+            self.data = {"step_token": "current", "step_state": self.state}
+
         async def get_state(self):
-            return "ProfileStates:waiting_anon_terms"
+            return self.state
 
         async def get_data(self):
-            return {}
+            return dict(self.data)
 
         async def update_data(self, **kwargs):
-            return None
+            self.data.update(kwargs)
 
         async def set_state(self, state=None):
-            return None
+            self.state = state.state if state else None
 
     try:
         update = SimpleNamespace(
-            data="user:createprofile:anon_accept",
+            data="user:createprofile:anon_accept:current",
             from_user=SimpleNamespace(id=owner),
             answer=noop,
             message=SimpleNamespace(edit_reply_markup=noop, answer=noop),
@@ -170,9 +175,18 @@ def test_first_anon_accept_sends_invoice(monkeypatch):
     calls = {"invoice": 0, "message": 0}
 
     async def send_invoice(**kwargs):
+        assert kwargs["currency"] == "XTR"
+        order = Store.payment.get_order(kwargs["payload"])
+        assert order.user_id == UID and order.payment_type == "anon"
+        assert order.amount == kwargs["prices"][0].amount
+        assert kwargs["reply_markup"].inline_keyboard[0][0].pay is True
         calls["invoice"] += 1
 
     async def send_message(**kwargs):
+        keyboard = kwargs.get("reply_markup")
+        assert keyboard is None or all(
+            not button.pay for row in keyboard.inline_keyboard for button in row
+        ), "Telegram rejects pay buttons outside invoices"
         calls["message"] += 1
 
     class State:
@@ -180,7 +194,7 @@ def test_first_anon_accept_sends_invoice(monkeypatch):
             return "ProfileStates:waiting_anon_terms"
 
         async def get_data(self):
-            return {}
+            return {"step_token": "current", "step_state": "ProfileStates:waiting_anon_terms"}
 
         async def update_data(self, **kwargs):
             return None
@@ -190,7 +204,7 @@ def test_first_anon_accept_sends_invoice(monkeypatch):
 
     try:
         update = SimpleNamespace(
-            data="user:createprofile:anon_accept",
+            data="user:createprofile:anon_accept:current",
             from_user=SimpleNamespace(id=UID),
             answer=noop,
             message=SimpleNamespace(edit_reply_markup=noop, answer=noop),
@@ -204,7 +218,7 @@ def test_first_anon_accept_sends_invoice(monkeypatch):
         delete_user_data(UID)
 
 
-def test_payment_switches_profile_to_anonymous():
+def test_payment_switches_profile_to_anonymous(monkeypatch):
     from telegram.user.handlers.subscription import successful_payment
 
     charge = "charge_switch_payment"
@@ -214,13 +228,30 @@ def test_payment_switches_profile_to_anonymous():
         answers.append(text)
 
     class State:
+        async def get_state(self):
+            return "ProfileStates:waiting_anon_terms"
+
         async def get_data(self):
-            return {"edit_mode": True, "edit_field": "publish_type"}
+            return {"edit_mode": True, "edit_field": "publish_type", "step_token": "current"}
 
         async def clear(self):
             return None
 
     try:
+        from telegram.user.handlers import subscription
+
+        def apply_anonymous_profile(user_id, charge_id, token):
+            Store.anon_access.grant(user_id, charge_id)
+            Store.user.update(Store.user.get_by_user_id(user_id).id, is_anonymous=True)
+            return True
+
+        monkeypatch.setattr(subscription.Store.payment, "anonymous_operation_status",
+                            lambda *args, **kwargs: "pending", raising=False)
+        monkeypatch.setattr(subscription.Store.payment, "apply_anonymous_profile",
+                            apply_anonymous_profile, raising=False)
+        async def send_profile(*args, **kwargs):
+            return None
+        monkeypatch.setattr(subscription, "send_profile", send_profile)
         Store.user.create(
             user_id=UID, name="Open", age=30, city="X", sex=False,
             text="t", is_anonymous=False, is_approved=True,

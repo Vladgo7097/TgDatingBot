@@ -1,10 +1,10 @@
 {
-  "bot_token": "TEST_TOKEN",
+  "bot_token": "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk",
   "list_admin_user_id": [
     8350367322
   ],
   "db_path": "store/db.sqlite",
-  "database_url": "postgresql+psycopg://tgdating:tgdating@127.0.0.1:5432/tgdating",
+  "database_url": "postgresql+psycopg://tgdating:tgdating@127.0.0.1:5432/tgdating_test",
   "downloads_path": "assets/downloads/",
   "subscription_price_3_days": 50,
   "subscription_price_7_days": 100,
@@ -40,7 +40,7 @@
   "legal_accept_text": "Принимаю все условия",
   "nominatim_user_agent": "TgDatingBot/1.0 (contact: you@example.com)",
   "elastic_url": "http://localhost:9200",
-  "elastic_index": "profiles",
+  "elastic_index": "profiles_test",
   "profile_menu_emoji": {
     "delete": "5411218378423575851",
     "back": "5413573223092624530",

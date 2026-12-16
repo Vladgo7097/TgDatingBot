@@ -1,4 +1,7 @@
+import asyncio
+
 from aiogram import Bot, Dispatcher
+from aiogram.methods import GetUpdates
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import ExceptionTypeFilter
 from aiogram.types import ChatMemberUpdated, ErrorEvent, Update
@@ -12,6 +15,19 @@ from telegram.admin.handlers import setup_admin_handlers
 from telegram.middlewares.logging import UserActionLoggingMiddleware
 from telegram.middlewares.rate_limit import RateLimitMiddleware
 from telegram.utilits.metrics import track
+from telegram.utilits.metrics_server import readiness
+
+
+async def polling_readiness(make_request, bot, method):
+    if not isinstance(method, GetUpdates):
+        return await make_request(bot, method)
+    try:
+        result = await make_request(bot, method)
+    except BaseException:
+        readiness.stop()
+        raise
+    readiness.success()
+    return result
 
 
 async def on_forbidden(event: ErrorEvent) -> bool:
@@ -33,7 +49,9 @@ async def membership(event: ChatMemberUpdated, event_update: Update):
 class DatingBot():
     def __init__(self):
         self.bot = Bot(token=BOT_TOKEN)
-        self.dp = Dispatcher(storage=PostgresStorage())
+        storage = PostgresStorage()
+        self.dp = Dispatcher(storage=storage, events_isolation=storage.create_isolation())
+        self.bot.session.middleware(polling_readiness)
         self.dp.message.middleware(RateLimitMiddleware())
         self.dp.message.middleware(UserActionLoggingMiddleware())
         self.dp.callback_query.middleware(RateLimitMiddleware())
@@ -50,8 +68,25 @@ class DatingBot():
         self.dp.include_router(admin_router)
         
     async def start(self):
-        await setup_commands(self.bot)
-        await self.dp.start_polling(self.bot)
+        readiness.reset()
+        try:
+            await self.bot.me()
+            await setup_commands(self.bot, strict=True)
+            polling = asyncio.create_task(self.dp.start_polling(
+                self.bot, tasks_shutdown_timeout=30.0,
+                tasks_concurrency_limit=64, close_bot_session=False,
+            ))
+            try:
+                await asyncio.shield(polling)
+            except asyncio.CancelledError:
+                readiness.stop()
+                if not polling.done():
+                    await self.dp.stop_polling()
+                await polling
+                raise
+        finally:
+            readiness.stop()
     
     async def stop(self):
-        await self.dp.stop_polling(self.bot)
+        readiness.stop()
+        await self.dp.stop_polling()

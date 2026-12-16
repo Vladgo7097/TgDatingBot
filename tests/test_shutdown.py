@@ -2,12 +2,15 @@ import asyncio
 from types import SimpleNamespace
 
 import main
+import pytest
+
+pytestmark = pytest.mark.no_database
 
 
 def test_shutdown_cleans_tasks_metrics_and_resources(monkeypatch):
     calls = {"flushed": False, "disposed": False}
 
-    async def flush():
+    def flush():
         calls["flushed"] = True
 
     fake_store = SimpleNamespace(

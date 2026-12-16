@@ -14,7 +14,7 @@ def test_find_sex_step_transitions_to_name(monkeypatch):
     # на простой namespace, чтобы не поднимать реальный Telegram context
     monkeypatch.setattr(profile_module, "CallbackQuery", SimpleNamespace)
 
-    state_data = {}
+    state_data = {"step_token": "current", "step_state": ProfileStates.waiting_find_sex.state}
 
     class State:
         def __init__(self):
@@ -36,7 +36,7 @@ def test_find_sex_step_transitions_to_name(monkeypatch):
         return None
 
     update = SimpleNamespace(
-        data="user:createprofile:find_sex:male",
+        data="user:createprofile:find_sex:male:current",
         from_user=SimpleNamespace(id=700200),
         answer=noop,
         message=SimpleNamespace(delete=noop),
